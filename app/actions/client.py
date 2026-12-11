@@ -52,6 +52,15 @@ class ITrackLiveConnectionError(ITrackLiveError):
         super().__init__(f"Could not reach iTrackLive for the {what} request: {type(error).__name__}")
 
 
+class ITrackLiveInvalidURL(ITrackLiveError):
+    """The API root can't be sent to: a settings problem, not iTrackLive being unreachable, so not retried."""
+
+    def __init__(self, *, what: str):
+        self.what = what
+        super().__init__(f"The iTrackLive API URL can't be used for the {what} request: check the connection's "
+                         "base URL")
+
+
 class ITrackLiveBadResponse(ITrackLiveError):
     """iTrackLive answered with a success status but a body that can't be read."""
 
@@ -93,10 +102,9 @@ _REJECTIONS = {401: ITrackLiveUnauthorized, 403: ITrackLiveForbidden, 404: ITrac
 # Values
 
 class Vehicle(NamedTuple):
-    # The vehicle's UID as text: its device id in Gundi, and the key of its saved state.
+    # The vehicle's UID as text: its device id in Gundi, the key of its saved state, and what its positions
+    # are requested with.
     id: str
-    # The UID as iTrackLive sent it.
-    uid: Any
     name: Optional[str]
 
 
@@ -114,8 +122,9 @@ class Position(NamedTuple):
     timestamp_ms: int
     latitude: float
     longitude: float
-    speed: int
-    direction: int
+    # None when iTrackLive sent none, or one that can't be read: the position is still sent, without it.
+    speed: Optional[int]
+    direction: Optional[int]
 
 
 class Positions(list):
@@ -141,14 +150,21 @@ def format_time(moment: datetime) -> str:
     return moment.astimezone(API_TIMEZONE).strftime(TIME_FORMAT)
 
 
+def _uid_text(uid: Any) -> Optional[str]:
+    """A UID as text, as v1 sent it: v1 sent int(UID), so 12345.0 and " 12345" are both "12345"."""
+    if isinstance(uid, float) and uid.is_integer():
+        uid = int(uid)
+    return _text(uid)
+
+
 def vehicle_from_record(record: Any) -> Optional[Vehicle]:
     """A `unit_list` record as a Vehicle, or None if it has no UID."""
     if not isinstance(record, dict):
         return None
-    uid = record.get("UID")
-    if _text(uid) is None:
+    uid = _uid_text(record.get("UID"))
+    if uid is None:
         return None
-    return Vehicle(id=_text(uid), uid=uid, name=_text(record.get("Name")))
+    return Vehicle(id=uid, name=_text(record.get("Name")))
 
 
 def _number(value: Any) -> Optional[float]:
@@ -178,7 +194,11 @@ def _integer(value: Any) -> Optional[int]:
 
 
 def parse_position(item: Any) -> Optional[Position]:
-    """A `data` item as a Position, or None if it can't be read."""
+    """A `data` item as a Position, or None if its time or location can't be read.
+
+    Speed and Direction only fill the observation's extra data, so one that's missing or can't be read is left
+    out rather than losing the position (v1 stopped on it, and every vehicle after it).
+    """
     if not isinstance(item, dict) or not isinstance(item.get("DateTime"), str):
         return None
     try:
@@ -187,9 +207,9 @@ def parse_position(item: Any) -> Optional[Position]:
         return None
     recorded_at = local.replace(tzinfo=API_TIMEZONE).astimezone(timezone.utc)
     latitude, longitude = _number(item.get("Lat")), _number(item.get("Lon"))
-    speed, direction = _integer(item.get("Speed")), _integer(item.get("Direction"))
-    if None in (latitude, longitude, speed, direction):
+    if latitude is None or longitude is None:
         return None
+    speed, direction = _integer(item.get("Speed")), _integer(item.get("Direction"))
     return Position(recorded_at=recorded_at, timestamp_ms=int(recorded_at.timestamp()) * 1000,
                     latitude=latitude, longitude=longitude, speed=speed, direction=direction)
 
@@ -229,8 +249,9 @@ async def _post(base_url: str, path: str, form: Dict[str, str], *, what: str, ti
         else:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.post(_url(base_url, path), data=form)
-    except (httpx.TransportError, httpx.DecodingError, httpx.InvalidURL) as e:
-        # InvalidURL: an API root httpx can't send to, so iTrackLive can't be reached at it.
+    except httpx.InvalidURL:
+        raise ITrackLiveInvalidURL(what=what) from None
+    except (httpx.TransportError, httpx.DecodingError) as e:
         raise ITrackLiveConnectionError(what=what, error=e) from e
     if not 200 <= response.status_code < 300:
         raise _REJECTIONS.get(response.status_code, ITrackLiveRequestRejected)(
@@ -251,19 +272,21 @@ async def list_units(base_url: str, api_key: str, *, timeout: httpx.Timeout = DE
     body = await _post(base_url, "unit_list", {"auth": api_key, "filter": "current"}, what=what,
                        timeout=timeout, http=http)
     if body is None:
-        return VehicleList()
+        # Not "no vehicles", which is []: an empty answer says nothing about the key, so a connection test
+        # must not pass on it (v1 crashed on it).
+        raise ITrackLiveBadResponse(what=what, reason="empty body")
     if not isinstance(body, list):
         raise ITrackLiveBadResponse(what=what, reason="expected a JSON list")
     vehicles = [vehicle for vehicle in map(vehicle_from_record, body) if vehicle]
     return VehicleList(vehicles, unreadable=len(body) - len(vehicles))
 
 
-async def get_positions(base_url: str, api_key: str, uid: Any, start: datetime, end: datetime, *,
+async def get_positions(base_url: str, api_key: str, uid: str, start: datetime, end: datetime, *,
                         timeout: httpx.Timeout = DEFAULT_TIMEOUT,
                         http: Optional[httpx.AsyncClient] = None) -> Positions:
     """A vehicle's positions between two times, in the order iTrackLive sent them."""
     what = "positions"
-    form = {"auth": api_key, "uid": str(uid), "from": format_time(start), "to": format_time(end)}
+    form = {"auth": api_key, "uid": uid, "from": format_time(start), "to": format_time(end)}
     body = await _post(base_url, "data", form, what=what, timeout=timeout, http=http)
     if body is None:
         return Positions()

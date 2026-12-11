@@ -15,6 +15,7 @@ from app.actions.client import (
     ITrackLiveBadResponse,
     ITrackLiveConnectionError,
     ITrackLiveForbidden,
+    ITrackLiveInvalidURL,
     ITrackLiveNotFound,
     ITrackLiveRateLimited,
     ITrackLiveRequestRejected,
@@ -48,14 +49,14 @@ async def test_the_vehicle_list_is_requested_as_v1_did():
     request = route.calls.last.request
     assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
     assert form(route) == {"auth": KEY, "filter": "current"}
-    assert vehicles == [client.Vehicle(id="101", uid=101, name="Game Drive 3")]
+    assert vehicles == [client.Vehicle(id="101", name="Game Drive 3")]
 
 
 @pytest.mark.asyncio
 async def test_positions_are_requested_with_the_uid_as_text_and_v1_time_format():
     with respx.mock:
         route = respx.post(f"{BASE_URL}data").mock(return_value=httpx.Response(200, json=[]))
-        await client.get_positions(BASE_URL, KEY, 101, START, END)
+        await client.get_positions(BASE_URL, KEY, "101", START, END)
     assert form(route) == {"auth": KEY, "uid": "101", "from": "2026/12/11 10:00:00", "to": "2026/12/11 12:00:00"}
 
 
@@ -76,7 +77,7 @@ async def test_an_error_status_raises_its_error_without_quoting_the_key(status, 
     with respx.mock:
         respx.post(f"{BASE_URL}data").mock(return_value=httpx.Response(status, text=f"auth={KEY} refused"))
         with pytest.raises(error) as raised:
-            await client.get_positions(BASE_URL, KEY, 101, START, END)
+            await client.get_positions(BASE_URL, KEY, "101", START, END)
     assert raised.value.status_code == status
     assert KEY not in str(raised.value) and KEY not in repr(raised.value)
 
@@ -97,7 +98,7 @@ async def test_a_body_that_is_not_json_is_a_bad_response():
     with respx.mock:
         respx.post(f"{BASE_URL}data").mock(return_value=httpx.Response(200, text="<html>error</html>"))
         with pytest.raises(ITrackLiveBadResponse, match="not JSON"):
-            await client.get_positions(BASE_URL, KEY, 101, START, END)
+            await client.get_positions(BASE_URL, KEY, "101", START, END)
 
 
 @pytest.mark.asyncio
@@ -109,16 +110,33 @@ async def test_a_json_answer_that_is_not_a_list_is_a_bad_response(call):
             if call == "list_units":
                 await client.list_units(BASE_URL, KEY)
             else:
-                await client.get_positions(BASE_URL, KEY, 101, START, END)
+                await client.get_positions(BASE_URL, KEY, "101", START, END)
 
 
 @pytest.mark.asyncio
-async def test_an_empty_body_is_no_data():
+async def test_an_empty_body_is_no_positions():
+    with respx.mock:
+        respx.post(f"{BASE_URL}data").mock(return_value=httpx.Response(200, content=b"  "))
+        assert await client.get_positions(BASE_URL, KEY, "101", START, END) == []
+
+
+@pytest.mark.asyncio
+async def test_an_empty_vehicle_list_body_is_a_bad_response_not_an_empty_account():
+    """An empty answer says nothing about the key, so a connection test can't pass on it; [] is no vehicles."""
     with respx.mock:
         respx.post(f"{BASE_URL}unit_list").mock(return_value=httpx.Response(200, content=b""))
-        respx.post(f"{BASE_URL}data").mock(return_value=httpx.Response(200, content=b"  "))
-        assert await client.list_units(BASE_URL, KEY) == []
-        assert await client.get_positions(BASE_URL, KEY, 101, START, END) == []
+        with pytest.raises(ITrackLiveBadResponse, match="empty body"):
+            await client.list_units(BASE_URL, KEY)
+
+
+@pytest.mark.asyncio
+async def test_an_api_url_httpx_cant_send_to_is_an_invalid_url_not_a_connection_error():
+    with respx.mock:
+        respx.post(f"{BASE_URL}unit_list").mock(side_effect=httpx.InvalidURL("bad host"))
+        with pytest.raises(ITrackLiveInvalidURL) as raised:
+            await client.list_units(BASE_URL, KEY)
+    assert not isinstance(raised.value, ITrackLiveConnectionError)
+    assert KEY not in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -142,6 +160,16 @@ async def test_records_without_a_uid_are_counted_not_listed():
     assert [vehicle.id for vehicle in vehicles] == ["101", "A1", "102"]
     assert vehicles[2].name is None
     assert vehicles.unreadable == 4
+
+
+@pytest.mark.asyncio
+async def test_a_uid_is_read_as_v1_sent_it():
+    """v1 sent int(UID): a whole number sent as a float, or text with spaces round it, is the same vehicle."""
+    records = [{"UID": 101.0}, {"UID": " 102 "}, {"UID": 103.5}]
+    with respx.mock:
+        respx.post(f"{BASE_URL}unit_list").mock(return_value=httpx.Response(200, json=records))
+        vehicles = await client.list_units(BASE_URL, KEY)
+    assert [vehicle.id for vehicle in vehicles] == ["101", "102", "103.5"]
 
 
 # Positions
@@ -168,11 +196,19 @@ def test_coordinates_given_as_text_are_read_as_v1_did():
     assert (parsed.latitude, parsed.longitude) == (-33.5, 26.1)
 
 
+@pytest.mark.parametrize("overrides, speed, direction", [
+    ({"Speed": None}, None, 180),    # v1 stopped the vehicle, and every vehicle after it, on each of these
+    ({"Direction": "north"}, 42, None),
+    ({"Speed": "12.5"}, None, 180),
+    ({"Speed": True, "Direction": None}, None, None),
+])
+def test_a_speed_or_direction_that_cant_be_read_is_left_out_and_the_position_kept(overrides, speed, direction):
+    parsed = client.parse_position(position(**overrides))
+    assert (parsed.speed, parsed.direction) == (speed, direction)
+    assert parsed.timestamp_ms == 1796984100000
+
+
 @pytest.mark.parametrize("overrides", [
-    {"Speed": None},                 # v1 stopped the vehicle, and every vehicle after it, on each of these
-    {"Direction": "north"},
-    {"Speed": "12.5"},
-    {"Speed": True},
     {"Lat": "abc"},
     {"Lon": None},
     {"Lat": float("nan")},
@@ -191,17 +227,17 @@ def test_an_item_that_isnt_a_position_is_none(item):
 
 @pytest.mark.asyncio
 async def test_unreadable_positions_are_counted_and_the_rest_kept():
-    items = [position(), position(Speed=None), position(DateTime="2026/12/11 10:16:00"), "junk"]
+    items = [position(), position(Lat=None), position(DateTime="2026/12/11 10:16:00"), "junk"]
     with respx.mock:
         respx.post(f"{BASE_URL}data").mock(return_value=httpx.Response(200, json=items))
-        positions = await client.get_positions(BASE_URL, KEY, 101, START, END)
+        positions = await client.get_positions(BASE_URL, KEY, "101", START, END)
     assert [p.recorded_at.minute for p in positions] == [15, 16]
     assert positions.unreadable == 2
     assert positions.sample == '"junk"'
 
 
 def test_a_long_unreadable_item_is_sampled_short():
-    positions = client.parse_positions([position(Speed=None, Note="x" * 1000)])
+    positions = client.parse_positions([position(Lat=None, Note="x" * 1000)])
     assert len(positions.sample) == client.SAMPLE_LENGTH
 
 

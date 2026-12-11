@@ -141,6 +141,7 @@ async def test_a_bad_port_is_reported_as_invalid_settings_not_a_crash():
     (httpx.Response(429), IntegrationRateLimitError),
     (httpx.Response(503), IntegrationBadResponseError),
     (httpx.Response(200, json={"error": "invalid auth"}), IntegrationBadResponseError),
+    (httpx.Response(200, content=b""), IntegrationBadResponseError),  # says nothing either way: not a pass
 ])
 async def test_failures_that_say_nothing_about_the_key_fail_the_check(response, error):
     with respx.mock:
@@ -149,3 +150,12 @@ async def test_failures_that_say_nothing_about_the_key_fail_the_check(response, 
         with pytest.raises(error) as raised:
             await check()
     assert KEY not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_an_api_url_httpx_cant_send_to_is_reported_as_invalid_settings():
+    with respx.mock:
+        respx.post(UNIT_LIST_URL).mock(side_effect=httpx.InvalidURL("bad host"))
+        result = await check()
+    assert result["valid_credentials"] is False and "base URL" in result["error"]
+    assert KEY not in result["error"]

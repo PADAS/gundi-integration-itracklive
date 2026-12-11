@@ -293,6 +293,27 @@ async def test_speed_and_direction_are_sent_as_v1_coerced_them(api, state, sent,
 
 
 @pytest.mark.asyncio
+async def test_a_speed_or_direction_that_cant_be_read_is_left_out_not_the_position(api, state, sent, warnings,
+                                                                                 integration):
+    api.add_vehicle(101)
+    await up_to_date(state, integration, 101)
+    api.raw["101"] = [{"DateTime": text(NOW_MS - MINUTE), "Lat": -33.5, "Lon": 26.1, "Speed": None,
+                       "Direction": 90}]
+    result = await pull(integration)
+    assert observations(sent)[0]["additional"] == {"Direction": 90}  # v1 lost the position, and every vehicle after
+    assert result["unreadable_positions"] == 0
+
+
+@pytest.mark.asyncio
+async def test_positions_are_requested_with_the_uid_as_v1_sent_it(api, state, sent, warnings, integration):
+    api.add_vehicle(101.0)
+    api.add_position(101, NOW_MS - MINUTE)
+    await pull(integration)
+    assert {request[0] for request in api.data_requests} == {"101"}
+    assert observations(sent)[0]["source"] == "101"
+
+
+@pytest.mark.asyncio
 async def test_a_uid_that_isnt_a_number_is_pulled_like_any_other(api, state, sent, warnings, integration):
     api.add_vehicle("A1")
     api.add_vehicle(102)
@@ -555,7 +576,7 @@ async def test_unreadable_positions_are_skipped_and_reported_once_a_day(api, sta
     api.add_vehicle(102)
     await up_to_date(state, integration, 101, 102)
     good = {"DateTime": text(NOW_MS - MINUTE), "Lat": -33.5, "Lon": 26.1, "Speed": 1, "Direction": 2}
-    api.raw["101"] = [good, {**good, "Speed": None}, {**good, "DateTime": "not a date"}]
+    api.raw["101"] = [good, {**good, "Lat": None}, {**good, "DateTime": "not a date"}]
     api.add_position(102, NOW_MS - MINUTE)
 
     result = await pull(integration)

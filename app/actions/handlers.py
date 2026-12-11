@@ -40,6 +40,7 @@ from .client import (
     ITrackLiveConnectionError,
     ITrackLiveError,
     ITrackLiveForbidden,
+    ITrackLiveInvalidURL,
     ITrackLiveNotFound,
     ITrackLiveRateLimited,
     ITrackLiveRequestRejected,
@@ -240,6 +241,8 @@ def _as_integration_error(error: ITrackLiveError) -> IntegrationError:
         return IntegrationRateLimitError(str(error), status_code=status_code)
     if isinstance(error, ITrackLiveConnectionError):
         return IntegrationConnectionError(str(error))
+    if isinstance(error, ITrackLiveInvalidURL):
+        return IntegrationConfigurationError(str(error))
     if isinstance(error, (ITrackLiveBadResponse, ITrackLiveRequestRejected)):
         return IntegrationBadResponseError(str(error), status_code=status_code)
     return IntegrationError(str(error))
@@ -257,6 +260,8 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
     except (ITrackLiveUnauthorized, ITrackLiveForbidden) as e:
         return {"valid_credentials": False,
                 "error": f"iTrackLive refused the API key (HTTP {e.status_code}). Check the key."}
+    except ITrackLiveInvalidURL as e:
+        return {"valid_credentials": False, "error": str(e)}
     except ITrackLiveError as e:
         # iTrackLive could not say either way (unreachable, rate limited, a server error, an answer that isn't
         # iTrackLive's): report the failure rather than call the key invalid.
@@ -333,8 +338,10 @@ def _observation(vehicle: Vehicle, position: Position) -> dict:
         "type": "tracking-device",
         "recorded_at": position.recorded_at.isoformat(),
         "location": {"lat": position.latitude, "lon": position.longitude},
-        # Exactly v1's, capitalised keys included (plan.md section 0).
-        "additional": {"Direction": position.direction, "Speed": position.speed},
+        # Exactly v1's, capitalised keys included (plan.md section 0); one iTrackLive sent none of, or one that
+        # couldn't be read, is left out (v1 dropped the position).
+        "additional": {key: value for key, value in (("Direction", position.direction), ("Speed", position.speed))
+                       if value is not None},
     }
 
 
@@ -671,7 +678,7 @@ class _ObservationsPuller:
                     self.timed_out.add(vehicle.id)
                     return
                 window_end = min(window_start + WINDOW_MS, till_ms)
-                positions = await self.api.call(client.get_positions, vehicle.uid, _as_time(window_start),
+                positions = await self.api.call(client.get_positions, vehicle.id, _as_time(window_start),
                                                 _as_time(window_end))
                 if positions.unreadable:
                     self.unreadable += positions.unreadable
