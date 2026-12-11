@@ -382,23 +382,47 @@ async def test_a_position_uploaded_late_is_still_sent(api, state, sent, warnings
 
 
 @pytest.mark.asyncio
-async def test_an_empty_past_window_moves_the_cursor_past_it(api, state, sent, warnings, integration):
+async def test_positions_uploaded_three_days_late_are_still_sent(api, state, sent, warnings, integration):
+    """The empty days within LATE_DATA_GRACE_MS aren't moved past, so what the tracker uploads late is read."""
     api.add_vehicle(101)
-    await state.set_cursor(integration, 101, NOW_MS - 3 * DAY)
+    await state.set_cursor(integration, 101, NOW_MS - 3 * DAY)  # its last position, then out of coverage
     await pull(integration)
-    # Two empty windows in the past, then the last one up to now: the cursor stops a second before its start.
     assert api.data_requests == windows(101, NOW_MS - 3 * DAY, 3)
-    assert state.vehicle(integration, 101)["cursor"] == NOW_MS - DAY - SECOND
+    assert state.vehicle(integration, 101)["cursor"] == NOW_MS - 3 * DAY  # v1 moved it past the empty days
 
-    api.data_requests.clear()
-    api.now += 600
-    await pull(integration)  # the silent gap is not read again: only the last day, once, then on from there
-    assert api.data_requests == [("101", NOW_MS - DAY - SECOND, NOW_MS - SECOND),
-                                 ("101", NOW_MS - SECOND, NOW_MS + 10 * MINUTE)]
+    api.add_position(101, NOW_MS - 2 * DAY - 6 * 60 * MINUTE)  # back in coverage, it uploads what it buffered
+    api.add_position(101, NOW_MS - DAY)
     api.data_requests.clear()
     api.now += 600
     await pull(integration)
-    assert api.data_requests == [("101", NOW_MS - 2 * SECOND, NOW_MS + 20 * MINUTE)]
+    assert sent_times(sent) == [iso(NOW_MS - 2 * DAY - 6 * 60 * MINUTE), iso(NOW_MS - DAY)]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_gap_older_than_the_grace_is_moved_past_and_the_vehicle_still_reaches_now(
+        api, state, sent, warnings, integration):
+    api.add_vehicle(101)
+    await state.set_cursor(integration, 101, NOW_MS - 10 * DAY)
+
+    result = await pull(integration)
+
+    assert api.data_requests == windows(101, NOW_MS - 10 * DAY, handlers.WINDOWS_PER_VEHICLE_PER_RUN)
+    # The empty days more than a week old are moved past, to a second before the grace's edge, and not read again.
+    assert state.vehicle(integration, 101)["cursor"] == NOW_MS - 7 * DAY - SECOND
+    assert result["vehicles_behind"] == 1
+
+    # From the grace's edge, one run still reaches now: a silent vehicle reads its last week every run.
+    api.add_position(101, NOW_MS + 5 * MINUTE)
+    api.data_requests.clear()
+    api.now += 600
+    result = await pull(integration)
+    assert api.data_requests == windows(101, NOW_MS - 7 * DAY - SECOND, 8, end_ms=NOW_MS + 10 * MINUTE)
+    assert sent_times(sent) == [iso(NOW_MS + 5 * MINUTE)]
+    assert result["vehicles_behind"] == 0
+
+
+def test_a_run_reads_enough_windows_to_cross_the_grace():
+    assert handlers.WINDOWS_PER_VEHICLE_PER_RUN * handlers.WINDOW_MS >= handlers.LATE_DATA_GRACE_MS + 2 * DAY
 
 
 @pytest.mark.asyncio
@@ -423,7 +447,7 @@ async def test_a_position_at_a_window_end_is_sent_once_when_to_is_inclusive(api,
 
 
 @pytest.mark.asyncio
-async def test_a_backlog_is_read_a_week_a_run_without_holding_up_other_vehicles(api, state, sent, warnings,
+async def test_a_backlog_is_read_nine_days_a_run_without_holding_up_other_vehicles(api, state, sent, warnings,
                                                                                integration, mocker):
     mocker.patch.object(handlers, "VEHICLE_CONCURRENCY", 1)
     api.add_vehicle(101)
@@ -437,8 +461,8 @@ async def test_a_backlog_is_read_a_week_a_run_without_holding_up_other_vehicles(
     result = await pull(integration)
 
     assert sent_times(sent, "102") == [iso(NOW_MS - MINUTE)]  # up to date, whatever 101's backlog
-    assert len(sent_times(sent, "101")) == 7
-    assert [r for r in api.data_requests if r[0] == "101"] == windows(101, NOW_MS - 20 * DAY, 7)
+    assert len(sent_times(sent, "101")) == 9
+    assert [r for r in api.data_requests if r[0] == "101"] == windows(101, NOW_MS - 20 * DAY, 9)
     assert result["vehicles_behind"] == 1 and result["vehicles_left_for_next_run"] == 0
     assert titles(warnings) == []  # a count, not a row
 
@@ -1211,6 +1235,74 @@ async def test_a_slow_run_does_not_overlap_the_next(api, state, sent, warnings, 
                               source_id=handlers.RUN_LOCK_SOURCE_ID)
     result = await pull(integration)
     assert "skipped" in result and api.data_requests == []
+
+
+@pytest.mark.asyncio
+async def test_the_lock_expires_before_the_next_scheduled_run(api, state, sent, warnings, integration):
+    api.add_vehicle(101)
+    await pull(integration)
+    ttl = state.ttls[(str(integration.id), "pull_observations", handlers.RUN_LOCK_SOURCE_ID)]
+    assert handlers.settings.MAX_ACTION_EXECUTION_TIME < ttl < 600  # the schedule is every 10 minutes
+
+
+@pytest.mark.asyncio
+async def test_a_send_still_in_flight_at_the_hard_stop_is_cut_off_and_sent_next_run(api, state, sent, warnings,
+                                                                                   integration, mocker):
+    """send-by only stops new sends; one Gundi request can take minutes, so it is cut off before the limit."""
+    mocker.patch.object(handlers.settings, "MAX_ACTION_EXECUTION_TIME", 0.5)  # a hard stop ~0.43 s away
+    _, send_by, hard_stop = handlers._deadlines(0.0)
+    assert 0 < send_by < hard_stop < 0.5
+    api.add_vehicle(101)
+    await up_to_date(state, integration, 101)
+    api.add_position(101, NOW_MS - MINUTE)
+
+    async def hangs(**kwargs):
+        await asyncio.sleep(30)
+
+    sent.side_effect = hangs
+    result = await asyncio.wait_for(pull(integration), 10)
+
+    assert result["observations_sent"] == 0 and result["vehicles_left_for_next_run"] == 1
+    assert state.vehicle(integration, 101)["cursor"] == NOW_MS - 5 * MINUTE  # so it is sent again next run
+
+
+@pytest.mark.asyncio
+async def test_a_run_where_iTrackLive_times_out_for_every_vehicle_is_a_connection_error(api, state, sent,
+                                                                                         warnings, integration):
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    await up_to_date(state, integration, 101, 102)
+    api.fail(101, httpx.ReadTimeout("slow"))
+    api.fail(102, httpx.ReadTimeout("slow"))
+    with pytest.raises(IntegrationConnectionError, match="every vehicle"):
+        await pull(integration)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_run_still_reports_the_vehicles_it_skipped(api, state, sent, warnings, integration):
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    await up_to_date(state, integration, 101, 102)
+    api.add_position(101, NOW_MS - MINUTE)
+    api.fail(102, 500)
+    gundi_called = asyncio.Event()
+
+    async def hangs(**kwargs):
+        gundi_called.set()
+        await asyncio.sleep(30)
+
+    sent.side_effect = hangs
+    task = asyncio.ensure_future(pull(integration))
+    await asyncio.wait_for(gundi_called.wait(), 5)
+    for _ in range(200):  # until vehicle 102's failure is recorded
+        if state.vehicle(integration, 102).get("failures"):
+            break
+        await asyncio.sleep(0.001)
+    task.cancel()  # the runner's limit
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert any(t.startswith("Could not read 1 vehicle this run") for t in titles(warnings))
 
 
 @pytest.mark.asyncio

@@ -79,10 +79,15 @@ MS_PER_DAY = 24 * 3600 * 1000
 # History is read at most this much at a time, as v1 does since GUNDI-6026, so a backlog is never one huge
 # request held in memory.
 WINDOW_MS = MS_PER_DAY
-# A vehicle reads at most this many windows a run (7 days), so one vehicle's backlog never holds up the others
-# (v1 finished each vehicle's backlog before starting the next): it catches up over the following runs. A week,
-# so a new vehicle's default lookback comes in on its first run.
-WINDOWS_PER_VEHICLE_PER_RUN = 7
+# A tracker out of coverage uploads its positions when it's back, dated when they were taken. An empty window
+# is moved past (the cursor saved at its end) only once it is this old, so positions uploaded up to a week late
+# are still read; v1 moved past any empty window in the past, and lost them. As EzyTrack's LATE_DATA_GRACE.
+LATE_DATA_GRACE_MS = 7 * MS_PER_DAY
+# A vehicle reads at most this many windows a run, so one vehicle's backlog never holds up the others (v1
+# finished each vehicle's backlog before starting the next): it catches up over the following runs. A silent
+# vehicle's cursor stays up to LATE_DATA_GRACE_MS (and a window) back, so it reads that far every run: two
+# windows more than the grace let it still reach now. That also covers a new vehicle's default lookback (7 days).
+WINDOWS_PER_VEHICLE_PER_RUN = LATE_DATA_GRACE_MS // WINDOW_MS + 2
 # A vehicle silent for longer than this is read back no further: v1 had no limit (plan.md section 0).
 MAX_CATCH_UP_DAYS = 30
 
@@ -113,9 +118,16 @@ STOP_SENDING_BEFORE_LIMIT_SECONDS = (int(GUNDI_API_RETRY["timeout"] + GUNDI_API_
 # No iTrackLive call is started later than this before the runner's limit. A call in flight then ends
 # within one retry budget, so well before the limit.
 STOP_STARTING_VEHICLES_BEFORE_LIMIT_SECONDS = STOP_SENDING_BEFORE_LIMIT_SECONDS + 30
+# A send to Gundi still in flight this long before the runner's limit is cut off (its batch is sent again next
+# run), so it can't eat the time kept for the report and the saves: one request may take GUNDI_API_RETRY's
+# timeout, which send-by alone doesn't bound. As Zeek GPS does.
+SEND_HARD_STOP_BEFORE_LIMIT_SECONDS = REPORT_TIMEOUT_SECONDS + ACTION_START_ALLOWANCE_SECONDS + 30
+# When the runner cancels a run, the report of the vehicles it skipped gets this long, as in CarTrack.
+CANCELLED_REPORT_TIMEOUT_SECONDS = 10
 # The lock outlives the runner's limit, after which the runner cancels the run, so a live run's lock
-# never expires and a run never releases a lock a later run has taken.
-RUN_LOCK_TTL_MARGIN_SECONDS = 60
+# never expires and a run never releases a lock a later run has taken. It expires before the next scheduled
+# run (every 600 s), so a lock a cancelled run couldn't release never costs that run.
+RUN_LOCK_TTL_MARGIN_SECONDS = 30
 # Time left for releasing the lock: the Redis retries of the delete wait about 30 s in all.
 RUN_LOCK_RELEASE_SECONDS = 45
 
@@ -146,7 +158,8 @@ CURSOR_CLOCK_TOLERANCE_MS = 3600 * 1000
 # Why a vehicle can't be pulled, in the daily report.
 REFUSED, KEEPS_FAILING = "refused", "keeps_failing"
 # Where a vehicle's failure came from, to name the cause when every vehicle a run reached failed.
-FROM_ITRACKLIVE, REFUSED_BY_ITRACKLIVE, REJECTED_BY_GUNDI = "itracklive", "refused", "gundi"
+FROM_ITRACKLIVE, REFUSED_BY_ITRACKLIVE, ITRACKLIVE_UNREACHABLE, REJECTED_BY_GUNDI = (
+    "itracklive", "refused", "unreachable", "gundi")
 
 
 def _clock() -> float:
@@ -164,8 +177,8 @@ def _warn_short_limit(limit: float, kept: float):
                    "calls; keeping %.0f s instead.", limit, STOP_STARTING_VEHICLES_BEFORE_LIMIT_SECONDS, kept)
 
 
-def _deadlines(started_at: float) -> Tuple[float, float]:
-    """When a run stops starting iTrackLive calls, and when it stops sending to Gundi.
+def _deadlines(started_at: float) -> Tuple[float, float, float]:
+    """When a run stops starting iTrackLive calls, when it stops sending to Gundi, and when it cuts off a send.
 
     When MAX_ACTION_EXECUTION_TIME is under twice the time a run keeps in hand, both margins shrink to
     fit in half of it, so the run still pulls vehicles.
@@ -175,7 +188,8 @@ def _deadlines(started_at: float) -> Tuple[float, float]:
     if scale < 1:
         _warn_short_limit(limit, STOP_STARTING_VEHICLES_BEFORE_LIMIT_SECONDS * scale)
     return (started_at + limit - STOP_STARTING_VEHICLES_BEFORE_LIMIT_SECONDS * scale,
-            started_at + limit - STOP_SENDING_BEFORE_LIMIT_SECONDS * scale)
+            started_at + limit - STOP_SENDING_BEFORE_LIMIT_SECONDS * scale,
+            started_at + limit - SEND_HARD_STOP_BEFORE_LIMIT_SECONDS * scale)
 
 
 class Credentials(NamedTuple):
@@ -416,7 +430,7 @@ class _Problem(NamedTuple):
 
 class _ObservationsPuller:
     def __init__(self, integration_id: str, api: _Api, config: PullObservationsConfig, deadline: float,
-                 send_by: float):
+                 send_by: float, hard_stop: float):
         self.integration_id = integration_id
         self.api = api
         self.config = config
@@ -424,6 +438,8 @@ class _ObservationsPuller:
         self.deadline = deadline
         # After this, no further batch is sent to Gundi; the positions not sent are read again next run.
         self.send_by = send_by
+        # A send still in flight at this time is cut off (see SEND_HARD_STOP_BEFORE_LIMIT_SECONDS).
+        self.hard_stop = hard_stop
         self.shared_names: set = set()  # vehicle names more than one vehicle has
         self.sent = 0
         self.rejected = 0  # observations Gundi rejected one by one, skipped as bad data
@@ -483,7 +499,11 @@ class _ObservationsPuller:
         if _clock() >= self.send_by:
             raise _SendTimeUp()
         try:
-            await send_observations_to_gundi(observations=chunk, integration_id=self.integration_id)
+            await asyncio.wait_for(send_observations_to_gundi(observations=chunk, integration_id=self.integration_id),
+                                   timeout=max(self.hard_stop - _clock(), 0))
+        except asyncio.TimeoutError:
+            # Cut off at the hard stop: not known to be accepted, so it is sent again next run.
+            raise _SendTimeUp() from None
         except Exception as e:
             if source_status_code(e) not in GUNDI_REJECTED_DATA_STATUSES:
                 raise
@@ -692,10 +712,10 @@ class _ObservationsPuller:
                     self.timed_out.add(vehicle.id)  # the next run carries on from the saved cursor
                     return
                 gap_end = window_end - 1000
-                if not new and window_end < till_ms and (cursor is None or cursor < gap_end):
-                    # Nothing to send in a window wholly in the past: move past it, as v1 does, so a long silent
-                    # gap is read once rather than on every run. To a second before its end, so a position at
-                    # the end itself is still read with the next window, whether or not "to" is inclusive.
+                if not new and window_end <= till_ms - LATE_DATA_GRACE_MS and (cursor is None or cursor < gap_end):
+                    # Nothing to send in a window older than LATE_DATA_GRACE_MS: move past it, so a long silent
+                    # gap isn't read on every run. To a second before its end, so a position at the end itself is
+                    # still read with the next window, whether or not "to" is inclusive.
                     await self._save_cursor(vehicle, state, gap_end, till_ms)
                 cursor = _cursor(state, till_ms)
                 window_start = window_end
@@ -708,9 +728,13 @@ class _ObservationsPuller:
         except ITrackLiveError as e:
             if _is_systemic(e):
                 raise
-            refused = isinstance(e, (ITrackLiveUnauthorized, ITrackLiveForbidden, ITrackLiveNotFound))
-            await self._failed(vehicle, state, str(e), getattr(e, "status_code", None),
-                               REFUSED_BY_ITRACKLIVE if refused else FROM_ITRACKLIVE)
+            if isinstance(e, (ITrackLiveUnauthorized, ITrackLiveForbidden, ITrackLiveNotFound)):
+                cause = REFUSED_BY_ITRACKLIVE
+            elif isinstance(e, ITrackLiveConnectionError):
+                cause = ITRACKLIVE_UNREACHABLE  # timed out, say: one slow vehicle doesn't end the run
+            else:
+                cause = FROM_ITRACKLIVE
+            await self._failed(vehicle, state, str(e), getattr(e, "status_code", None), cause)
             return
         if state.get("failures"):
             for key in ("failures", "failing_since", "last_error", "held_since"):
@@ -898,6 +922,12 @@ class _ObservationsPuller:
                     task.cancel()
                 # Let them unwind before the resume point is saved and the lock released.
                 await asyncio.gather(*tasks, *self.in_flight, return_exceptions=True)
+                # The vehicles skipped so far are still reported, briefly: the run is over its limit.
+                try:
+                    await asyncio.wait_for(self._report(), CANCELLED_REPORT_TIMEOUT_SECONDS)
+                except Exception:
+                    logger.exception("Could not report the skipped vehicles of a cancelled run (integration %s)",
+                                     self.integration_id)
                 raise
             for task in pending:
                 task.cancel()
@@ -956,6 +986,10 @@ class _ObservationsPuller:
             raise IntegrationAuthError(
                 f"iTrackLive refuses the positions of every vehicle this run reached ({counted}): check the API "
                 "key's access in iTrackLive.", status_code=status_codes[0] if len(status_codes) == 1 else None)
+        if kinds == {ITRACKLIVE_UNREACHABLE}:
+            raise IntegrationConnectionError(
+                f"iTrackLive's answer didn't come for every vehicle this run reached ({counted}); see the warnings "
+                "above.")
         if kinds == {REJECTED_BY_GUNDI}:
             raise IntegrationError(f"Gundi rejected the observations of every vehicle this run reached ({counted}); "
                                    "see the warnings above.")
@@ -991,15 +1025,15 @@ def _shared_names(vehicles: List[Vehicle]) -> set:
 
 
 async def _pull_observations(integration_id: str, credentials: Credentials, config: PullObservationsConfig,
-                             deadline: float, send_by: float) -> dict:
+                             deadline: float, send_by: float, hard_stop: float) -> dict:
     # A stale pooled connection fails as ITrackLiveConnectionError, which is retried on a fresh one.
     async with httpx.AsyncClient(timeout=client.DEFAULT_TIMEOUT) as http:
-        return await _pull_with(_Api(credentials, http), integration_id, config, deadline, send_by)
+        return await _pull_with(_Api(credentials, http), integration_id, config, deadline, send_by, hard_stop)
 
 
 async def _pull_with(api: _Api, integration_id: str, config: PullObservationsConfig, deadline: float,
-                     send_by: float) -> dict:
-    puller = _ObservationsPuller(integration_id, api, config, deadline, send_by)
+                     send_by: float, hard_stop: float) -> dict:
+    puller = _ObservationsPuller(integration_id, api, config, deadline, send_by, hard_stop)
     try:
         try:
             listed = await api.call(client.list_units)
@@ -1034,8 +1068,8 @@ async def action_pull_observations(integration: Integration, action_config: Pull
         logger.info("A previous pull for integration %s is still running; skipping this run.", integration_id)
         return {"skipped": "A previous pull for this integration is still running."}
     try:
-        deadline, send_by = _deadlines(locked_at)
-        return await _pull_observations(integration_id, credentials, action_config, deadline, send_by)
+        deadline, send_by, hard_stop = _deadlines(locked_at)
+        return await _pull_observations(integration_id, credentials, action_config, deadline, send_by, hard_stop)
     finally:
         try:
             # Only release the lock while it can't expire before the delete is done; past that, a later run
