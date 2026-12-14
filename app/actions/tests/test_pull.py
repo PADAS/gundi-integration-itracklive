@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 from urllib.parse import parse_qs
 
 import httpx
+import pydantic
 import pytest
 import respx
 import stamina
@@ -250,6 +251,8 @@ async def test_first_run_sends_a_position_as_v1_shaped_it(api, state, sent, warn
     assert observations(sent) == [{
         "source": "101",
         "source_name": "Game Drive 3",
+        # v1 got its subject type from Gundi v1's device-group settings; v2 sends the connection's, truck by default.
+        "subject_type": "truck",
         "type": "tracking-device",
         "recorded_at": iso(NOW_MS - 10 * MINUTE),
         "location": {"lat": -33.5, "lon": 26.1},
@@ -265,6 +268,45 @@ async def test_first_run_sends_a_position_as_v1_shaped_it(api, state, sent, warn
                       "vehicles_left_for_next_run": 0, "vehicle_records_unreadable": 0}
     assert titles(warnings) == []
     assert api.keys_seen == {KEY}
+
+
+@pytest.mark.asyncio
+async def test_the_configured_subject_type_is_sent(api, state, sent, warnings, integration):
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    api.add_position(101, NOW_MS - 10 * MINUTE)
+    api.add_position(102, NOW_MS - 9 * MINUTE)
+
+    await pull(integration, subject_type="car")
+
+    assert [o["subject_type"] for o in observations(sent)] == ["car", "car"]
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_a_cleared_subject_type_falls_back_to_truck(value):
+    # The portal saves a cleared field as "", and Gundi drops an empty subject type: new subjects would be rangers.
+    assert PullObservationsConfig(subject_type=value).subject_type == "truck"
+
+
+def test_a_subject_type_is_trimmed_and_lowercased():
+    # EarthRanger matches subtypes exactly and creates unknown ones, so "Truck" would not be a truck.
+    assert PullObservationsConfig(subject_type="  Truck ").subject_type == "truck"
+
+
+def test_a_connection_saved_before_the_field_existed_gets_truck():
+    assert PullObservationsConfig.parse_obj({}).subject_type == "truck"
+
+
+def test_a_subject_type_longer_than_earthranger_allows_is_refused():
+    with pytest.raises(pydantic.ValidationError):
+        PullObservationsConfig(subject_type="x" * 41)
+    assert PullObservationsConfig.schema()["properties"]["subject_type"]["maxLength"] == 40
+
+
+def test_the_subject_type_shows_in_the_portal_form_after_the_lookback():
+    schema = PullObservationsConfig.schema()["properties"]["subject_type"]
+    assert (schema["title"], schema["default"]) == ("Subject type", "truck")
+    assert PullObservationsConfig.ui_schema()["ui:order"] == ["run_on_schedule", "initial_lookback_days", "subject_type"]
 
 
 @pytest.mark.asyncio

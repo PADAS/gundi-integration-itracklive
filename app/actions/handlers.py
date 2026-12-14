@@ -364,13 +364,15 @@ def _drop_reason(position: Position) -> Optional[str]:
     return None
 
 
-def _observation(vehicle: Vehicle, position: Position) -> dict:
-    """A position as a Gundi observation, laid out as v1 sent it."""
+def _observation(vehicle: Vehicle, position: Position, subject_type: str) -> dict:
+    """A position as a Gundi observation, laid out as v1 sent it, with the subject type v1 got from its settings."""
     return {
         "source": vehicle.id,
         # v1 sent no name for a vehicle without one, and EarthRanger named the subject after its device id.
         "source_name": vehicle.name or vehicle.id,
-        # No subject_type, as v1 sent none: EarthRanger keeps existing subjects' types (plan.md section 0).
+        # v1's connector sent none, but Gundi v1 filled one in from its device-group settings before routing; v2
+        # doesn't, so the connection's setting is sent. EarthRanger applies it to new subjects only.
+        "subject_type": subject_type,
         "type": "tracking-device",
         "recorded_at": position.recorded_at.isoformat(),
         "location": {"lat": position.latitude, "lon": position.longitude},
@@ -588,7 +590,7 @@ class _ObservationsPuller:
         return True
 
     async def _send_batch(self, vehicle: Vehicle, batch: List[Position], state: dict, till_ms: int) -> bool:
-        observations = [_observation(vehicle, position) for position in batch]
+        observations = [_observation(vehicle, position, self.config.subject_type) for position in batch]
         progress = _Progress()
         try:
             rejected, error = await self._post(observations, progress)
