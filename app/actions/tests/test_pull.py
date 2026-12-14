@@ -1199,6 +1199,49 @@ async def test_a_batch_held_after_its_worker_was_cancelled_is_still_recorded(api
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["gundi_fails", "time_runs_out"])
+async def test_a_rejected_request_is_halved_where_the_time_changes_so_nothing_accepted_is_resent(
+        api, state, sent, warnings, integration, stop):
+    api.add_vehicle(101)
+    await up_to_date(state, integration, 101)
+    t = NOW_MS - 4 * MINUTE
+    api.add_position(101, t)
+    api.add_position(101, t + MINUTE)
+    api.add_position(101, t + MINUTE, lat=-33.4)  # a twin across the middle: halving by index would split them
+    api.add_position(101, t + 2 * MINUTE)
+    requests = []
+
+    async def gundi(observations, **kwargs):
+        requests.append([o["recorded_at"] for o in observations])
+        if len(requests) == 1:
+            raise gundi_error(422)
+        if stop == "gundi_fails" and len(requests) == 3:
+            raise gundi_error(503)
+        if stop == "time_runs_out":
+            api.clock = handlers.settings.MAX_ACTION_EXECUTION_TIME - handlers.STOP_SENDING_BEFORE_LIMIT_SECONDS + 1
+        return {}
+
+    sent.side_effect = gundi
+    try:
+        await pull(integration)
+    except GundiAPIError:
+        assert stop == "gundi_fails"  # Gundi failing ends the run
+    assert requests[1] == [iso(t)]  # halved where the time changes, not through the twins
+    assert state.vehicle(integration, 101)["cursor"] == t
+
+    sent.side_effect, api.clock = None, 0.0
+    sent.reset_mock()
+    api.now += 600
+    await pull(integration)
+    assert sent_times(sent) == [iso(t + MINUTE), iso(t + MINUTE), iso(t + 2 * MINUTE)]  # t isn't sent again
+
+
+def test_a_request_all_at_one_time_is_halved_at_its_middle():
+    chunk = [{"recorded_at": "2026-12-11T12:00:00+00:00"}] * 5
+    assert handlers._split_point(chunk) == 2
+
+
+@pytest.mark.asyncio
 async def test_a_split_send_failing_after_gundi_took_its_first_half_keeps_that_half(api, state, sent, warnings,
                                                                                    integration, mocker):
     one_batch(mocker, size=4)

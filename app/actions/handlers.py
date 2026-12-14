@@ -389,6 +389,15 @@ def _batches(positions: List[Position]):
         yield batch
 
 
+def _split_point(chunk: List[dict]) -> int:
+    """Where to halve a rejected request: at the time change nearest its middle, as batches and requests are cut,
+    so a send stopped between the halves keeps all Gundi accepted. Only a request whose positions all share one
+    time is halved at its middle (the cursor is a time, so that one moment is sent again if the send stops)."""
+    middle = len(chunk) // 2
+    changes = [i for i in range(1, len(chunk)) if chunk[i]["recorded_at"] != chunk[i - 1]["recorded_at"]]
+    return min(changes, key=lambda i: (abs(i - middle), i)) if changes else middle
+
+
 def _as_time(ms: int) -> datetime:
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
 
@@ -534,7 +543,7 @@ class _ObservationsPuller:
                 # The bad observations can't be told from the good ones this run: hold the batch.
                 raise _BatchRejected(e)
             self.split_requests_left -= 2
-            half = len(chunk) // 2
+            half = _split_point(chunk)
             first, first_error = await self._post_chunk(chunk[:half], progress)
             second, second_error = await self._post_chunk(chunk[half:], progress)
             return first + second, second_error or first_error
