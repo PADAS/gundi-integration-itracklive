@@ -138,7 +138,7 @@ async def test_an_http_base_url_is_reported_as_invalid_settings():
 async def test_a_connection_without_a_base_url_is_checked_against_the_default_host():
     with respx.mock:
         route = respx.post("https://itl7.itracklive.co.za/api/unit_list").mock(
-            return_value=httpx.Response(200, json=[]))
+            return_value=httpx.Response(200, json=[{"UID": 1}]))
         assert await check(make_integration(base_url=None)) == {"valid_credentials": True}
     assert route.called
 
@@ -173,3 +173,19 @@ async def test_an_api_url_httpx_cant_send_to_is_reported_as_invalid_settings():
         result = await check()
     assert result["valid_credentials"] is False and "base URL" in result["error"]
     assert KEY not in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_no_vehicles_is_reported_as_a_likely_wrong_key():
+    """iTrackLive answers a wrong key with HTTP 200 and [] (checked on itl7.itracklive.co.za, 2026-12-14)."""
+    with respx.mock:
+        respx.post(UNIT_LIST_URL).mock(return_value=httpx.Response(200, json=[]))
+        result = await check()
+    assert result["valid_credentials"] is False and "check the connection's API key" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_records_without_a_uid_still_show_the_key_works():
+    with respx.mock:
+        respx.post(UNIT_LIST_URL).mock(return_value=httpx.Response(200, json=[{"Name": "no UID"}]))
+        assert await check() == {"valid_credentials": True}

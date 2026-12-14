@@ -811,13 +811,30 @@ async def test_every_vehicle_failing_fails_the_run_after_reporting_them(api, sta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 403, 404])
+@pytest.mark.parametrize("status", [401, 403])
 async def test_every_vehicle_refused_is_an_access_error_not_a_bad_response(api, state, sent, warnings, integration,
                                                                          status):
     api.add_vehicle(101)
     api.fail(101, status)
     with pytest.raises(IntegrationAuthError, match="refuses the positions of every vehicle"):
         await pull(integration)
+
+
+@pytest.mark.asyncio
+async def test_every_vehicle_unknown_to_itracklive_is_not_blamed_on_the_key(api, state, sent, warnings, integration):
+    api.add_vehicle(101)
+    api.fail(101, 404)
+    with pytest.raises(IntegrationBadResponseError, match="HTTP 404 for every vehicle") as raised:
+        await pull(integration)
+    assert not isinstance(raised.value, IntegrationAuthError)
+
+
+@pytest.mark.asyncio
+async def test_an_account_listing_no_vehicles_fails_as_a_likely_wrong_key(api, state, sent, warnings, integration):
+    """iTrackLive answers a wrong key with HTTP 200 and []: v1 completed every run with nothing sent."""
+    with pytest.raises(IntegrationAuthError, match="listed no vehicles"):
+        await pull(integration)
+    assert api.data_requests == []
 
 
 @pytest.mark.asyncio

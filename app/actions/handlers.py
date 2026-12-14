@@ -162,8 +162,14 @@ CURSOR_CLOCK_TOLERANCE_MS = 3600 * 1000
 # Why a vehicle can't be pulled, in the daily report.
 REFUSED, KEEPS_FAILING = "refused", "keeps_failing"
 # Where a vehicle's failure came from, to name the cause when every vehicle a run reached failed.
-FROM_ITRACKLIVE, REFUSED_BY_ITRACKLIVE, ITRACKLIVE_UNREACHABLE, REJECTED_BY_GUNDI = (
-    "itracklive", "refused", "unreachable", "gundi")
+FROM_ITRACKLIVE, REFUSED_BY_ITRACKLIVE, UNKNOWN_TO_ITRACKLIVE, ITRACKLIVE_UNREACHABLE, REJECTED_BY_GUNDI = (
+    "itracklive", "refused", "unknown", "unreachable", "gundi")
+
+# iTrackLive answers a wrong API key with HTTP 200 and an empty vehicle list, just as it would an account
+# without vehicles (checked against itl7.itracklive.co.za, 2026-12-14), so an empty list is reported as a
+# likely wrong key: either way there is nothing to pull.
+NO_VEHICLES_MESSAGE = ("iTrackLive listed no vehicles for this API key. It answers a wrong key this way, so check "
+                       "the connection's API key (or add vehicles to the iTrackLive account).")
 
 
 def _clock() -> float:
@@ -272,7 +278,7 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
     except IntegrationConfigurationError as e:
         return {"valid_credentials": False, "error": e.message}
     try:
-        await client.list_units(credentials.base_url, credentials.api_key)
+        listed = await client.list_units(credentials.base_url, credentials.api_key)
     except (ITrackLiveUnauthorized, ITrackLiveForbidden) as e:
         return {"valid_credentials": False,
                 "error": f"iTrackLive refused the API key (HTTP {e.status_code}). Check the key."}
@@ -282,6 +288,8 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
         # iTrackLive could not say either way (unreachable, rate limited, a server error, an answer that isn't
         # iTrackLive's): report the failure rather than call the key invalid.
         raise _as_integration_error(e) from e
+    if not listed and not listed.unreadable:
+        return {"valid_credentials": False, "error": NO_VEHICLES_MESSAGE}
     return {"valid_credentials": True}
 
 
@@ -730,8 +738,10 @@ class _ObservationsPuller:
         except ITrackLiveError as e:
             if _is_systemic(e):
                 raise
-            if isinstance(e, (ITrackLiveUnauthorized, ITrackLiveForbidden, ITrackLiveNotFound)):
+            if isinstance(e, (ITrackLiveUnauthorized, ITrackLiveForbidden)):
                 cause = REFUSED_BY_ITRACKLIVE
+            elif isinstance(e, ITrackLiveNotFound):
+                cause = UNKNOWN_TO_ITRACKLIVE  # the vehicle, not the key: reported as one that can't be pulled
             elif isinstance(e, ITrackLiveConnectionError):
                 cause = ITRACKLIVE_UNREACHABLE  # timed out, say: one slow vehicle doesn't end the run
             else:
@@ -750,7 +760,7 @@ class _ObservationsPuller:
                        self.integration_id)
         self.skipped.add(vehicle.id)
         self.causes[vehicle.id] = (cause, status_code)
-        refused = cause == REFUSED_BY_ITRACKLIVE
+        refused = cause in (REFUSED_BY_ITRACKLIVE, UNKNOWN_TO_ITRACKLIVE)
         failures = state.get("failures")
         state["failures"] = (failures if isinstance(failures, int) and not isinstance(failures, bool) else 0) + 1
         since = state.get("failing_since")
@@ -988,6 +998,10 @@ class _ObservationsPuller:
             raise IntegrationAuthError(
                 f"iTrackLive refuses the positions of every vehicle this run reached ({counted}): check the API "
                 "key's access in iTrackLive.", status_code=status_codes[0] if len(status_codes) == 1 else None)
+        if kinds == {UNKNOWN_TO_ITRACKLIVE}:
+            raise IntegrationBadResponseError(
+                f"iTrackLive answered HTTP 404 for every vehicle this run reached ({counted}), though it listed "
+                "them; see the warnings above.", status_code=404)
         if kinds == {ITRACKLIVE_UNREACHABLE}:
             raise IntegrationConnectionError(
                 f"iTrackLive's answer didn't come for every vehicle this run reached ({counted}); see the warnings "
@@ -1044,6 +1058,9 @@ async def _pull_with(api: _Api, integration_id: str, config: PullObservationsCon
             raise IntegrationAuthError(
                 f"iTrackLive refused the API key when listing the vehicles (HTTP {e.status_code}): check the "
                 "connection's API key.", status_code=e.status_code) from e
+        if not listed and not listed.unreadable:
+            # Fails visibly, every run, rather than completing with nothing sent (v1 did).
+            raise IntegrationAuthError(NO_VEHICLES_MESSAGE)
         if listed.unreadable:
             logger.warning("Skipped %s vehicle records without a UID (integration %s)", listed.unreadable,
                            integration_id)
