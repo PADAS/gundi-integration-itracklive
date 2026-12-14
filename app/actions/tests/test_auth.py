@@ -79,12 +79,37 @@ def test_the_base_url_must_be_a_plain_https_api_root(base_url):
 
 @pytest.mark.parametrize("base_url", [
     "https://itracklive.example.test:abc/api/", "https://itracklive.example.test:99999/api/",
-    "https://itracklive.example.test:0/api/", "https://:443/api/", "https://user@/api/",
+    "https://itracklive.example.test:0/api/", "https://:443/api/",
     "https://itracklive example.test/api/",
 ])
 def test_the_base_url_needs_a_valid_host_and_port(base_url):
     with pytest.raises(IntegrationConfigurationError, match="invalid host or port"):
         handlers._get_credentials(make_integration(base_url=base_url))
+
+
+@pytest.mark.parametrize("base_url", [
+    "https://bob@itracklive.example.test/itl/api/", "https://:s3cretPW@itracklive.example.test/itl/api/",
+    "https://bob:s3cretPW@itracklive.example.test:8443/itl/api/", "https://user@/api/",
+    # urlparse finds no user name or password in these, as the password holds "#", "/" or "?"
+    "https://bob:s3cret#PW@itracklive.example.test/itl/api/", "https://bob:s3cret/PW@itracklive.example.test/itl/api/",
+    "https://bob:s3cret?PW@itracklive.example.test/itl/api/",
+])
+def test_a_base_url_with_a_user_name_or_password_is_refused_without_repeating_them(base_url):
+    """httpx logs every request's URL, so credentials in it would be written to the logs on every request."""
+    with pytest.raises(IntegrationConfigurationError, match="must not contain a user name or password") as raised:
+        handlers._get_credentials(make_integration(base_url=base_url))
+    assert "bob" not in str(raised.value) and "s3cret" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_base_url_with_credentials_fails_the_connection_test_before_any_request():
+    with respx.mock(assert_all_called=False) as mock:
+        # Matched by host: a request's URL would start with the user name and password, not the host.
+        route = mock.post(host="itracklive.example.test").mock(
+            return_value=httpx.Response(200, json=[{"UID": 1}]))
+        result = await check(make_integration(base_url="https://bob:s3cretPW@itracklive.example.test/itl/api/"))
+    assert result["valid_credentials"] is False and "user name or password" in result["error"]
+    assert "s3cretPW" not in result["error"] and not route.called
 
 
 @pytest.mark.parametrize("base_url", ["https://itracklive.example.test:8443/itl/api/", "https://10.0.0.5/itl/api/"])

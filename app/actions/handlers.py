@@ -213,6 +213,14 @@ def _base_url(integration: Integration) -> str:
     Every live v1 integration uses DEFAULT_BASE_URL's host; a base URL is only needed for another iTrackLive host.
     """
     base_url = (integration.base_url or "").strip() or DEFAULT_BASE_URL
+    if "@" in base_url:
+        # A user name or password (user:pass@host). iTrackLive takes its key as the form field `auth`, never in the
+        # URL, and httpx logs every request's URL (at INFO, the template's default), so they would be written to
+        # the logs on every request. Checked on the whole text, first: urlparse misses them when the password holds
+        # "#", "/" or "?", and an API root has no other use for "@". The message doesn't repeat them.
+        raise IntegrationConfigurationError(
+            "The iTrackLive API URL must not contain a user name or password (the API key goes in the connection's "
+            "Authentication settings): check the connection's base URL.")
     parsed = urlparse(base_url)
     # Every request carries the API key, so plain http is refused.
     if parsed.scheme.lower() != "https" or not parsed.netloc:
