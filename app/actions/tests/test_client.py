@@ -49,7 +49,7 @@ async def test_the_vehicle_list_is_requested_as_v1_did():
     request = route.calls.last.request
     assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
     assert form(route) == {"auth": KEY, "filter": "current"}
-    assert vehicles == [client.Vehicle(id="101", name="Game Drive 3")]
+    assert vehicles == [client.Vehicle(id="101", uid="101", name="Game Drive 3")]
 
 
 @pytest.mark.asyncio
@@ -164,12 +164,14 @@ async def test_records_without_a_uid_are_counted_not_listed():
 
 @pytest.mark.asyncio
 async def test_a_uid_is_read_as_v1_sent_it():
-    """v1 sent int(UID): a whole number sent as a float, or text with spaces round it, is the same vehicle."""
-    records = [{"UID": 101.0}, {"UID": " 102 "}, {"UID": 103.5}]
+    """v1 requested positions with int(UID), but sent str(UID) as the device id: both are kept, so EarthRanger
+    keeps each vehicle's v1 subject."""
+    records = [{"UID": 101.0}, {"UID": " 102 "}, {"UID": 103.5}, {"UID": "A1"}, {"UID": 10 ** 400}]
     with respx.mock:
         respx.post(f"{BASE_URL}unit_list").mock(return_value=httpx.Response(200, json=records))
         vehicles = await client.list_units(BASE_URL, KEY)
-    assert [vehicle.id for vehicle in vehicles] == ["101", "102", "103.5"]
+    assert [vehicle.id for vehicle in vehicles][:4] == ["101.0", " 102 ", "103.5", "A1"]
+    assert [vehicle.uid for vehicle in vehicles] == ["101", "102", "103", "A1", str(10 ** 400)]
 
 
 # Positions
@@ -209,6 +211,7 @@ def test_a_speed_or_direction_that_cant_be_read_is_left_out_and_the_position_kep
 
 
 @pytest.mark.parametrize("overrides", [
+    {"Lat": 10 ** 400},              # an integer too large for a float: OverflowError, not a crash
     {"Lat": "abc"},
     {"Lon": None},
     {"Lat": float("nan")},

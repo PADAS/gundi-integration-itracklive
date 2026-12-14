@@ -309,8 +309,9 @@ async def test_positions_are_requested_with_the_uid_as_v1_sent_it(api, state, se
     api.add_vehicle(101.0)
     api.add_position(101, NOW_MS - MINUTE)
     await pull(integration)
-    assert {request[0] for request in api.data_requests} == {"101"}
-    assert observations(sent)[0]["source"] == "101"
+    assert {request[0] for request in api.data_requests} == {"101"}  # int(UID), as v1 requested it
+    assert observations(sent)[0]["source"] == "101.0"  # str(UID), as v1's device id: the same EarthRanger subject
+    assert state.vehicle(integration, "101.0")["cursor"] == NOW_MS - MINUTE
 
 
 @pytest.mark.asyncio

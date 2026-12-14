@@ -102,9 +102,11 @@ _REJECTIONS = {401: ITrackLiveUnauthorized, 403: ITrackLiveForbidden, 404: ITrac
 # Values
 
 class Vehicle(NamedTuple):
-    # The vehicle's UID as text: its device id in Gundi, the key of its saved state, and what its positions
-    # are requested with.
+    # The UID as v1 wrote it, str(UID): its device id in Gundi (so EarthRanger keeps the v1 subject) and the
+    # key of its saved state.
     id: str
+    # The UID its positions are requested with, as v1 sent it: int(UID) as text where that can be read.
+    uid: str
     name: Optional[str]
 
 
@@ -150,21 +152,28 @@ def format_time(moment: datetime) -> str:
     return moment.astimezone(API_TIMEZONE).strftime(TIME_FORMAT)
 
 
-def _uid_text(uid: Any) -> Optional[str]:
-    """A UID as text, as v1 sent it: v1 sent int(UID), so 12345.0 and " 12345" are both "12345"."""
-    if isinstance(uid, float) and uid.is_integer():
-        uid = int(uid)
-    return _text(uid)
+def _request_uid(uid: Any) -> Optional[str]:
+    """The UID positions are requested with, as v1 sent it: int(UID) as text, so 12345.0 and " 12345" are both
+    "12345". A UID int() can't read (v1 crashed on it) is sent as its text."""
+    if _text(uid) is None:
+        return None
+    try:
+        return str(int(uid))
+    except (TypeError, ValueError, OverflowError):
+        return _text(uid)
 
 
 def vehicle_from_record(record: Any) -> Optional[Vehicle]:
     """A `unit_list` record as a Vehicle, or None if it has no UID."""
     if not isinstance(record, dict):
         return None
-    uid = _uid_text(record.get("UID"))
+    raw = record.get("UID")
+    uid = _request_uid(raw)
     if uid is None:
         return None
-    return Vehicle(id=uid, name=_text(record.get("Name")))
+    # The device id is str(UID), exactly as v1 sent it: normalising it (12345.0 to "12345", say) would make
+    # EarthRanger start a new subject for the vehicle at cutover.
+    return Vehicle(id=str(raw), uid=uid, name=_text(record.get("Name")))
 
 
 def _number(value: Any) -> Optional[float]:
@@ -173,7 +182,7 @@ def _number(value: Any) -> Optional[float]:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an integer too large for a float
         return None
     return number if math.isfinite(number) else None
 

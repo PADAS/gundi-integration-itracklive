@@ -700,7 +700,7 @@ class _ObservationsPuller:
                     self.timed_out.add(vehicle.id)
                     return
                 window_end = min(window_start + WINDOW_MS, till_ms)
-                positions = await self.api.call(client.get_positions, vehicle.id, _as_time(window_start),
+                positions = await self.api.call(client.get_positions, vehicle.uid, _as_time(window_start),
                                                 _as_time(window_end))
                 if positions.unreadable:
                     self.unreadable += positions.unreadable
