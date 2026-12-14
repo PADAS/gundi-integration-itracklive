@@ -160,7 +160,7 @@ ZERO_POSITION, OUT_OF_RANGE, AT_OR_BEFORE_CURSOR, DUPLICATE, IN_THE_FUTURE = (
 # damaged. A cursor is never saved past now, but runners' clocks may differ a little.
 CURSOR_CLOCK_TOLERANCE_MS = 3600 * 1000
 # Why a vehicle can't be pulled, in the daily report.
-REFUSED, KEEPS_FAILING = "refused", "keeps_failing"
+REFUSED, UNKNOWN, KEEPS_FAILING = "refused", "unknown", "keeps_failing"
 # Where a vehicle's failure came from, to name the cause when every vehicle a run reached failed.
 FROM_ITRACKLIVE, REFUSED_BY_ITRACKLIVE, UNKNOWN_TO_ITRACKLIVE, ITRACKLIVE_UNREACHABLE, REJECTED_BY_GUNDI = (
     "itracklive", "refused", "unknown", "unreachable", "gundi")
@@ -284,6 +284,10 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
                 "error": f"iTrackLive refused the API key (HTTP {e.status_code}). Check the key."}
     except ITrackLiveInvalidURL as e:
         return {"valid_credentials": False, "error": str(e)}
+    except ITrackLiveNotFound:
+        return {"valid_credentials": False,
+                "error": "iTrackLive's API wasn't found at this address (HTTP 404): check the connection's base URL "
+                         f"(the API root, such as {DEFAULT_BASE_URL})."}
     except ITrackLiveError as e:
         # iTrackLive could not say either way (unreachable, rate limited, a server error, an answer that isn't
         # iTrackLive's): report the failure rather than call the key invalid.
@@ -432,7 +436,7 @@ class _Progress:
 
 class _Problem(NamedTuple):
     vehicle: Vehicle
-    kind: str            # REFUSED or KEEPS_FAILING
+    kind: str            # REFUSED, UNKNOWN or KEEPS_FAILING
     error: Optional[str]
     status_code: Optional[int]
     failing_since: Optional[float]
@@ -751,8 +755,8 @@ class _ObservationsPuller:
         if state.get("failures"):
             for key in ("failures", "failing_since", "last_error", "held_since"):
                 state.pop(key, None)
-            await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, state,
-                                          source_id=_vehicle_state_id(vehicle))
+            # Guarded: the vehicle was pulled, so a failure to clear its count mustn't end the run.
+            await self._save_state(vehicle, state)
 
     async def _failed(self, vehicle: Vehicle, state: dict, error: str, status_code: Optional[int], cause: str):
         """Record a vehicle's failure; it's reported at the end of the run (see _report)."""
@@ -760,7 +764,8 @@ class _ObservationsPuller:
                        self.integration_id)
         self.skipped.add(vehicle.id)
         self.causes[vehicle.id] = (cause, status_code)
-        refused = cause in (REFUSED_BY_ITRACKLIVE, UNKNOWN_TO_ITRACKLIVE)
+        # Reported at once, as they won't pass on their own: refused (the key's access) or unknown (HTTP 404).
+        kind = {REFUSED_BY_ITRACKLIVE: REFUSED, UNKNOWN_TO_ITRACKLIVE: UNKNOWN}.get(cause)
         failures = state.get("failures")
         state["failures"] = (failures if isinstance(failures, int) and not isinstance(failures, bool) else 0) + 1
         since = state.get("failing_since")
@@ -772,8 +777,8 @@ class _ObservationsPuller:
         except Exception:
             logger.exception("Could not save vehicle %s's failure count (integration %s)", self.label(vehicle),
                              self.integration_id)
-        if refused:
-            self.problems.append(_Problem(vehicle, REFUSED, error, status_code, state["failing_since"]))
+        if kind:
+            self.problems.append(_Problem(vehicle, kind, error, status_code, state["failing_since"]))
         elif state["failures"] > FAILED_RUNS_BEFORE_DAILY_REPORT:
             self.problems.append(_Problem(vehicle, KEEPS_FAILING, error, status_code, state["failing_since"]))
         else:
@@ -810,6 +815,7 @@ class _ObservationsPuller:
             return
         reasons = {
             REFUSED: "iTrackLive refuses to give its positions",
+            UNKNOWN: "iTrackLive doesn't know this vehicle (HTTP 404), though it lists it",
             KEEPS_FAILING: f"failed {FAILED_RUNS_BEFORE_DAILY_REPORT} runs or more in a row",
         }
         title = f"{_plural(len(due), 'vehicle')} can't be pulled"
@@ -827,8 +833,8 @@ class _ObservationsPuller:
         if await self._warn(title, vehicles=details,
                             reported=f"once every {REPORT_EVERY_SECONDS // 3600} h per vehicle, and on the run "
                                      "that first finds it",
-                            action="Check these vehicles and the API key's access in iTrackLive, or remove them "
-                                   "from the account if they are no longer tracked."):
+                            action="Check these vehicles in iTrackLive (for a refusal, the API key's access), or "
+                                   "remove them from the account if they are no longer tracked."):
             await self._mark_reported(due)
 
     async def _not_reported(self, problems: List[_Problem]) -> List[_Problem]:
@@ -1009,8 +1015,12 @@ class _ObservationsPuller:
         if kinds == {REJECTED_BY_GUNDI}:
             raise IntegrationError(f"Gundi rejected the observations of every vehicle this run reached ({counted}); "
                                    "see the warnings above.")
-        raise IntegrationBadResponseError(
-            f"Every vehicle this run reached failed ({counted}); see the warnings above for why.")
+        if kinds == {FROM_ITRACKLIVE}:
+            raise IntegrationBadResponseError(
+                f"Every vehicle this run reached failed on iTrackLive's answers ({counted}); see the warnings above.")
+        # Mixed causes: no one side to blame.
+        raise IntegrationError(f"Every vehicle this run reached failed ({counted}), for different reasons; see the "
+                               "warnings above.")
 
 
 def _in_resume_order(vehicles: List[Vehicle], resume: Optional[str]) -> List[Vehicle]:
@@ -1059,8 +1069,9 @@ async def _pull_with(api: _Api, integration_id: str, config: PullObservationsCon
                 f"iTrackLive refused the API key when listing the vehicles (HTTP {e.status_code}): check the "
                 "connection's API key.", status_code=e.status_code) from e
         if not listed and not listed.unreadable:
-            # Fails visibly, every run, rather than completing with nothing sent (v1 did).
-            raise IntegrationAuthError(NO_VEHICLES_MESSAGE)
+            # Fails visibly, every run, rather than completing with nothing sent (v1 did). Not as an auth error:
+            # a wrong key and an account without vehicles look the same, and the message names both.
+            raise IntegrationError(NO_VEHICLES_MESSAGE)
         if listed.unreadable:
             logger.warning("Skipped %s vehicle records without a UID (integration %s)", listed.unreadable,
                            integration_id)

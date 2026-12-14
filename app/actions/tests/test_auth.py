@@ -189,3 +189,12 @@ async def test_records_without_a_uid_still_show_the_key_works():
     with respx.mock:
         respx.post(UNIT_LIST_URL).mock(return_value=httpx.Response(200, json=[{"Name": "no UID"}]))
         assert await check() == {"valid_credentials": True}
+
+
+@pytest.mark.asyncio
+async def test_a_base_url_without_the_api_path_is_reported_as_invalid_settings():
+    with respx.mock:
+        respx.post(UNIT_LIST_URL).mock(return_value=httpx.Response(404))
+        result = await check()
+    assert result["valid_credentials"] is False and "check the connection's base URL" in result["error"]
+    assert KEY not in result["error"]

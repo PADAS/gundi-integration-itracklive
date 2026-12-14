@@ -830,10 +830,14 @@ async def test_every_vehicle_unknown_to_itracklive_is_not_blamed_on_the_key(api,
 
 
 @pytest.mark.asyncio
-async def test_an_account_listing_no_vehicles_fails_as_a_likely_wrong_key(api, state, sent, warnings, integration):
-    """iTrackLive answers a wrong key with HTTP 200 and []: v1 completed every run with nothing sent."""
-    with pytest.raises(IntegrationAuthError, match="listed no vehicles"):
+async def test_an_account_listing_no_vehicles_fails_naming_the_key_and_the_account(api, state, sent, warnings,
+                                                                                   integration):
+    """iTrackLive answers a wrong key with HTTP 200 and []: v1 completed every run with nothing sent. An account
+    without vehicles looks the same, so it isn't classified as an auth error."""
+    with pytest.raises(IntegrationError, match="listed no vehicles") as raised:
         await pull(integration)
+    assert type(raised.value) is IntegrationError
+    assert "API key" in str(raised.value) and "add vehicles" in str(raised.value)
     assert api.data_requests == []
 
 
@@ -1364,3 +1368,61 @@ async def test_time_running_out_between_windows_leaves_the_vehicle_for_next_run(
     assert sent_times(sent) == [iso(NOW_MS - 3 * DAY + MINUTE)]
     assert result["vehicles_left_for_next_run"] == 1
     assert state.vehicle(integration, 101)["cursor"] == NOW_MS - 3 * DAY + MINUTE
+
+
+@pytest.mark.asyncio
+async def test_a_vehicle_itracklive_doesnt_know_is_reported_as_such_not_as_refused(api, state, sent, warnings,
+                                                                                 integration):
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    await up_to_date(state, integration, 101, 102)
+    api.fail(102, 404)
+    await pull(integration)
+    [data] = warning_data(warnings, "1 vehicle can't be pulled")
+    assert data["vehicles"][0]["reason"].startswith("iTrackLive doesn't know this vehicle (HTTP 404)")
+
+
+@pytest.mark.asyncio
+async def test_every_vehicle_failing_for_different_reasons_doesnt_blame_one_side(api, state, sent, warnings,
+                                                                                integration):
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    await up_to_date(state, integration, 101, 102)
+    api.fail(101, 500)
+    api.fail(102, httpx.ReadTimeout("slow"))
+    with pytest.raises(IntegrationError, match="for different reasons") as raised:
+        await pull(integration)
+    assert type(raised.value) is IntegrationError
+
+
+@pytest.mark.asyncio
+async def test_every_vehicle_failing_on_itracklives_answers_is_a_bad_response(api, state, sent, warnings,
+                                                                             integration):
+    api.add_vehicle(101)
+    await up_to_date(state, integration, 101)
+    api.fail(101, 500)
+    with pytest.raises(IntegrationBadResponseError, match="iTrackLive's answers"):
+        await pull(integration)
+
+
+@pytest.mark.asyncio
+async def test_a_failure_to_clear_a_recovered_vehicles_count_doesnt_end_the_run(api, state, sent, warnings,
+                                                                               integration, mocker):
+    api.add_vehicle(101)
+    api.add_vehicle(102)
+    await up_to_date(state, integration, 102)
+    await state.set_state(str(integration.id), "pull_observations",
+                          {"cursor": NOW_MS - 5 * MINUTE, "failures": 2, "failing_since": NOW - 1200},
+                          source_id="vehicle:101")
+    api.add_position(102, NOW_MS - MINUTE)
+    set_state = state.set_state
+
+    async def redis_blips_for_101(integration_id, action_id, value, source_id="no-source"):
+        if source_id == "vehicle:101":
+            raise ConnectionError("Redis timed out")
+        await set_state(integration_id, action_id, value, source_id=source_id)
+
+    mocker.patch.object(state, "set_state", side_effect=redis_blips_for_101)
+    result = await pull(integration)  # vehicle 101 reads nothing new, then its count can't be cleared
+    assert sent_times(sent, "102") == [iso(NOW_MS - MINUTE)]
+    assert result["vehicles_skipped"] == 0
