@@ -57,8 +57,8 @@ class ITrackLiveInvalidURL(ITrackLiveError):
 
     def __init__(self, *, what: str):
         self.what = what
-        super().__init__(f"The iTrackLive API URL can't be used for the {what} request: check the connection's "
-                         "base URL")
+        super().__init__(f"The iTrackLive API URL can't be used for the {what} request: check the "
+                         "Connection URL")
 
 
 class ITrackLiveBadResponse(ITrackLiveError):

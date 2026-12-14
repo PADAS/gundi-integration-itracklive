@@ -8,8 +8,25 @@ DEFAULT_LOOKBACK_DAYS = 7
 # Support could set v1's window per integration; 30 days is the most a v2 connection reads back.
 MAX_LOOKBACK_DAYS = 30
 
+# The API root both live v1 integrations use (Amakhala, i.e. Specialised Tracking, and CSA), over https: v1 used
+# http, sending the key in clear; the host serves the same API over https with a valid certificate. The portal shows
+# no base URL for this type when a connection is made (gundi-portal's TYPES_WITH_REQUIRED_BASE_URL), so the address is
+# set here, with the API key, as Gestfrota and CarTrack do.
+DEFAULT_ENDPOINT = "https://itl7.itracklive.co.za/api/"
+
 
 class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
+    endpoint: str = Field(
+        DEFAULT_ENDPOINT,
+        title="Connection URL",
+        description=(
+            f"The iTrackLive API address. Leave it as {DEFAULT_ENDPOINT} unless iTrackLive gave the account "
+            "another one. It must start with https://."
+        ),
+        # Masked in activity events (the template's redaction reads writeOnly; the portal form is unchanged): a
+        # user name or password typed into the address would otherwise go out in clear with every failure event.
+        writeOnly=True,
+    )
     api_key: SecretStr = Field(
         ...,
         title="API key",
@@ -18,8 +35,16 @@ class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
     )
 
     ui_global_options: GlobalUISchemaOptions = GlobalUISchemaOptions(
-        order=["api_key"],
+        order=["endpoint", "api_key"],
     )
+
+    @validator("endpoint", pre=True, always=True)
+    def blank_endpoint_is_the_default(cls, value):
+        # The portal saves a cleared field as "", and settings saved before the field existed have none. Whether
+        # the address can be used is checked when it is, so the connection test can say what's wrong with it.
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return DEFAULT_ENDPOINT
+        return value.strip() if isinstance(value, str) else value
 
     @validator("api_key")
     def api_key_is_not_blank(cls, value: SecretStr) -> SecretStr:

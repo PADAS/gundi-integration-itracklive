@@ -208,8 +208,10 @@ def activity(mocker):
 
 @pytest.fixture
 def integration():
-    return SimpleNamespace(id=uuid.uuid4(), base_url=BASE_URL,
-                           configurations=[SimpleNamespace(action=SimpleNamespace(value="auth"), data=AUTH)])
+    # The connection's general base URL is not read: the Connection URL is in the Authentication settings.
+    return SimpleNamespace(id=uuid.uuid4(), base_url="https://ignored.example.test/api/",
+                           configurations=[SimpleNamespace(action=SimpleNamespace(value="auth"),
+                                                           data={**AUTH, "endpoint": BASE_URL})])
 
 
 async def pull(integration, **config):

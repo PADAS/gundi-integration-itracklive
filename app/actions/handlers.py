@@ -48,7 +48,7 @@ from .client import (
     Position,
     Vehicle,
 )
-from .configurations import AuthenticateConfig, PullObservationsConfig
+from .configurations import DEFAULT_ENDPOINT, AuthenticateConfig, PullObservationsConfig
 from .core import action_title
 
 logger = logging.getLogger(__name__)
@@ -69,10 +69,6 @@ REPORTED_SOURCE_ID = "__reported__"
 UNREADABLE_REPORT_SOURCE_ID = "__unreadable_data_report__"
 
 # Retries within a run, for failures that may pass: iTrackLive unreachable, throttling, server errors.
-# The API root both live v1 integrations use (Amakhala, i.e. Specialised Tracking, and CSA), over https: v1
-# used http, sending the key in clear; the host serves the same API over https with a valid certificate.
-DEFAULT_BASE_URL = "https://itl7.itracklive.co.za/api/"
-
 RETRY_ATTEMPTS = 3
 RETRY_WAIT = dict(wait_initial=1.0, wait_max=10.0)
 RETRY_BUDGET_SECONDS = RETRY_ATTEMPTS * (client.DEFAULT_TIMEOUT.read + client.DEFAULT_TIMEOUT.connect) + 30
@@ -207,12 +203,13 @@ class Credentials(NamedTuple):
     api_key: str
 
 
-def _base_url(integration: Integration) -> str:
-    """The iTrackLive API root: the connection's base URL, or DEFAULT_BASE_URL when it has none.
+def _base_url(endpoint: str) -> str:
+    """The iTrackLive API root, from the Connection URL in the Authentication settings, checked before any request.
 
-    Every live v1 integration uses DEFAULT_BASE_URL's host; a base URL is only needed for another iTrackLive host.
+    Every live v1 integration uses DEFAULT_ENDPOINT's host; another address is only needed for another iTrackLive
+    host. The connection's general base URL is not read: the portal doesn't offer it for this type.
     """
-    base_url = (integration.base_url or "").strip() or DEFAULT_BASE_URL
+    base_url = (endpoint or "").strip() or DEFAULT_ENDPOINT
     if "@" in base_url:
         # A user name or password (user:pass@host). iTrackLive takes its key as the form field `auth`, never in the
         # URL, and httpx logs every request's URL (at INFO, the template's default), so they would be written to
@@ -220,18 +217,18 @@ def _base_url(integration: Integration) -> str:
         # "#", "/" or "?", and an API root has no other use for "@". The message doesn't repeat them.
         raise IntegrationConfigurationError(
             "The iTrackLive API URL must not contain a user name or password (the API key goes in the connection's "
-            "Authentication settings): check the connection's base URL.")
+            "Authentication settings): check the Connection URL.")
     parsed = urlparse(base_url)
     # Every request carries the API key, so plain http is refused.
     if parsed.scheme.lower() != "https" or not parsed.netloc:
         raise IntegrationConfigurationError(
             "The iTrackLive API URL must be a full URL starting with https:// (for example "
-            f"{DEFAULT_BASE_URL}): check the connection's base URL.")
+            f"{DEFAULT_ENDPOINT}): check the Connection URL.")
     if parsed.query or parsed.fragment:
         # Endpoint paths are appended to it, so they would land after the query string.
         raise IntegrationConfigurationError(
             "The iTrackLive API URL must be the API root, without a ?query or #fragment: check the "
-            "connection's base URL.")
+            "Connection URL.")
     try:
         port_ok = parsed.port is None or parsed.port > 0  # parsed.port raises on a port that isn't a number
         httpx.URL(base_url)
@@ -240,7 +237,7 @@ def _base_url(integration: Integration) -> str:
     if not port_ok or not parsed.hostname or any(char.isspace() for char in parsed.hostname):
         # Otherwise httpx refuses it at the first request, as an error no connection test would explain.
         raise IntegrationConfigurationError(
-            "The iTrackLive API URL has an invalid host or port: check the connection's base URL.")
+            "The iTrackLive API URL has an invalid host or port: check the Connection URL.")
     return base_url
 
 
@@ -259,7 +256,7 @@ def _get_credentials(integration: Integration, auth_config: Optional[Authenticat
             raise IntegrationConfigurationError(
                 f"The connection's Authentication settings are invalid ({', '.join(fields)}): "
                 "correct them in its Authentication settings.") from None
-    return Credentials(base_url=_base_url(integration), api_key=auth_config.api_key.get_secret_value())
+    return Credentials(base_url=_base_url(auth_config.endpoint), api_key=auth_config.api_key.get_secret_value())
 
 
 def _as_integration_error(error: ITrackLiveError) -> IntegrationError:
@@ -294,8 +291,8 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
         return {"valid_credentials": False, "error": str(e)}
     except ITrackLiveNotFound:
         return {"valid_credentials": False,
-                "error": "iTrackLive's API wasn't found at this address (HTTP 404): check the connection's base URL "
-                         f"(the API root, such as {DEFAULT_BASE_URL})."}
+                "error": "iTrackLive's API wasn't found at this address (HTTP 404): check the Connection URL "
+                         f"(the API root, such as {DEFAULT_ENDPOINT})."}
     except ITrackLiveError as e:
         # iTrackLive could not say either way (unreachable, rate limited, a server error, an answer that isn't
         # iTrackLive's): report the failure rather than call the key invalid.
