@@ -58,9 +58,14 @@ def test_pull_config_lookback_is_bounded(days):
 # The API root
 
 @pytest.mark.parametrize("base_url", [None, "", "   "])
-def test_a_connection_without_a_base_url_is_a_configuration_error(base_url):
-    with pytest.raises(IntegrationConfigurationError, match="base URL"):
-        handlers._get_credentials(make_integration(base_url=base_url))
+def test_a_connection_without_a_base_url_uses_the_host_every_live_customer_uses(base_url):
+    assert handlers._get_credentials(make_integration(base_url=base_url)).base_url == \
+        "https://itl7.itracklive.co.za/api/"
+
+
+def test_v1s_plain_http_endpoint_is_refused_naming_the_https_one():
+    with pytest.raises(IntegrationConfigurationError, match="https://itl7.itracklive.co.za/api/"):
+        handlers._get_credentials(make_integration(base_url="http://itl7.itracklive.co.za/api/"))
 
 
 @pytest.mark.parametrize("base_url", [
@@ -124,9 +129,18 @@ async def test_a_refused_key(status):
 
 
 @pytest.mark.asyncio
-async def test_a_missing_base_url_is_reported_as_invalid_settings():
-    result = await check(make_integration(base_url=None))
-    assert result["valid_credentials"] is False and "base URL" in result["error"]
+async def test_an_http_base_url_is_reported_as_invalid_settings():
+    result = await check(make_integration(base_url="http://itl7.itracklive.co.za/api/"))
+    assert result["valid_credentials"] is False and "https://" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_connection_without_a_base_url_is_checked_against_the_default_host():
+    with respx.mock:
+        route = respx.post("https://itl7.itracklive.co.za/api/unit_list").mock(
+            return_value=httpx.Response(200, json=[]))
+        assert await check(make_integration(base_url=None)) == {"valid_credentials": True}
+    assert route.called
 
 
 @pytest.mark.asyncio

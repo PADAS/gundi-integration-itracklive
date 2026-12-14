@@ -69,6 +69,10 @@ REPORTED_SOURCE_ID = "__reported__"
 UNREADABLE_REPORT_SOURCE_ID = "__unreadable_data_report__"
 
 # Retries within a run, for failures that may pass: iTrackLive unreachable, throttling, server errors.
+# The API root both live v1 integrations use (Amakhala, i.e. Specialised Tracking, and CSA), over https: v1
+# used http, sending the key in clear; the host serves the same API over https with a valid certificate.
+DEFAULT_BASE_URL = "https://itl7.itracklive.co.za/api/"
+
 RETRY_ATTEMPTS = 3
 RETRY_WAIT = dict(wait_initial=1.0, wait_max=10.0)
 RETRY_BUDGET_SECONDS = RETRY_ATTEMPTS * (client.DEFAULT_TIMEOUT.read + client.DEFAULT_TIMEOUT.connect) + 30
@@ -198,19 +202,17 @@ class Credentials(NamedTuple):
 
 
 def _base_url(integration: Integration) -> str:
-    """The iTrackLive API root: the connection's base URL, as each v1 integration had its own endpoint.
+    """The iTrackLive API root: the connection's base URL, or DEFAULT_BASE_URL when it has none.
 
-    Required: whether every customer shares one host is open question Q3 in plan.md section 0.
+    Every live v1 integration uses DEFAULT_BASE_URL's host; a base URL is only needed for another iTrackLive host.
     """
-    base_url = (integration.base_url or "").strip()
-    if not base_url:
-        raise IntegrationConfigurationError(
-            "The connection has no iTrackLive API URL: set its base URL to the API root the account uses.")
+    base_url = (integration.base_url or "").strip() or DEFAULT_BASE_URL
     parsed = urlparse(base_url)
     # Every request carries the API key, so plain http is refused.
     if parsed.scheme.lower() != "https" or not parsed.netloc:
         raise IntegrationConfigurationError(
-            "The iTrackLive API URL must be a full URL starting with https://: check the connection's base URL.")
+            "The iTrackLive API URL must be a full URL starting with https:// (for example "
+            f"{DEFAULT_BASE_URL}): check the connection's base URL.")
     if parsed.query or parsed.fragment:
         # Endpoint paths are appended to it, so they would land after the query string.
         raise IntegrationConfigurationError(
@@ -1055,7 +1057,7 @@ async def _pull_with(api: _Api, integration_id: str, config: PullObservationsCon
 
 
 @action_title("Pull Observations")
-@crontab_schedule("*/10 * * * *")  # as v1 (first-deploy.sh); the live cron is open question Q2
+@crontab_schedule("*/10 * * * *")  # as v1's live Cloud Scheduler job (itracklive-production-schedule)
 @activity_logger()
 async def action_pull_observations(integration: Integration, action_config: PullObservationsConfig):
     """Pull the positions of every vehicle on the iTrackLive account into Gundi."""

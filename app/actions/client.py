@@ -28,9 +28,9 @@ import httpx
 DEFAULT_TIMEOUT = httpx.Timeout(20.0, connect=3.1)  # as in the v1 connector
 
 TIME_FORMAT = "%Y/%m/%d %H:%M:%S"
-# The timezone iTrackLive's times are written in. v1 assumes UTC, both for the times it sends and the
-# ones it reads, and nobody has confirmed it (plan.md section 0, open question Q1). If iTrackLive turns
-# out to use South African time, this is the one place to change (to timezone(timedelta(hours=2))).
+# The timezone iTrackLive's times are written in: UTC, as v1 assumes for the times it sends and reads.
+# Confirmed on live data (2026-12-14): positions taken at 15:01 UTC arrived by a 15:11 UTC run, where
+# South African time would have put them 2 hours in the future.
 API_TIMEZONE = timezone.utc
 
 # How much of an unreadable position is kept as a sample for the activity log.
