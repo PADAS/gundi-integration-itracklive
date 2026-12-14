@@ -1117,12 +1117,14 @@ async def test_time_running_out_mid_batch_keeps_what_gundi_accepted(api, state, 
 
 
 @pytest.mark.asyncio
-async def test_time_running_out_mid_batch_never_splits_a_time(api, state, sent, warnings, integration, mocker):
+async def test_time_running_out_mid_batch_never_resends_what_gundi_accepted(api, state, sent, warnings, integration,
+                                                                           mocker):
+    """Requests are cut only where the time changes, so a send stopped between them keeps all Gundi accepted."""
     one_batch(mocker)
     api.add_vehicle(101)
     await up_to_date(state, integration, 101)
     t = NOW_MS - 4 * MINUTE
-    # Requests of 2: [t, t+1], [t+1 elsewhere, t+2]. Only t is wholly sent when time runs out.
+    # Requests of about 2, never splitting a time: [t, t+1, t+1 elsewhere], then [t+2].
     api.add_position(101, t)
     api.add_position(101, t + MINUTE)
     api.add_position(101, t + MINUTE, lat=-33.4)
@@ -1134,9 +1136,15 @@ async def test_time_running_out_mid_batch_never_splits_a_time(api, state, sent, 
 
     sent.side_effect = gundi
     result = await pull(integration)
-    assert state.vehicle(integration, 101)["cursor"] == t
-    # Gundi took 2, but the position at t + 1 min is read and sent again next run with its twin, so only t counts.
-    assert result["observations_sent"] == 1
+    assert [len(call.kwargs["observations"]) for call in sent.call_args_list] == [3]
+    assert state.vehicle(integration, 101)["cursor"] == t + MINUTE
+    assert result["observations_sent"] == 3
+
+    sent.side_effect, api.clock = None, 0.0
+    sent.reset_mock()
+    api.now += 600
+    await pull(integration)
+    assert sent_times(sent) == [iso(t + 2 * MINUTE)]  # nothing Gundi took is sent again
 
 
 @pytest.mark.asyncio

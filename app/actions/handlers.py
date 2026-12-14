@@ -495,17 +495,22 @@ class _ObservationsPuller:
     # Sending
 
     async def _post(self, observations: List[dict], progress: "_Progress") -> Tuple[int, Optional[Exception]]:
-        """Post observations in requests of OBSERVATIONS_BATCH_SIZE at most; how many Gundi rejected, and why.
+        """Post observations in requests of about OBSERVATIONS_BATCH_SIZE; how many Gundi rejected, and why.
 
-        `progress` follows how far through `observations` Gundi has answered, so a send cut off by send-by
-        can keep what was accepted (see _save_accepted_part).
+        Requests are cut only where the time changes, as _batches cuts batches: a send stopped between two
+        requests then never splits the positions that share a time, so what Gundi accepted is kept rather than
+        rolled back and sent again (see _save_accepted_part). `progress` follows how far through `observations`
+        Gundi has answered.
         """
-        rejected, error = 0, None
-        for start in range(0, len(observations), OBSERVATIONS_BATCH_SIZE):
-            chunk_rejected, chunk_error = await self._post_chunk(
-                observations[start:start + OBSERVATIONS_BATCH_SIZE], progress)
+        rejected, error, start = 0, None, 0
+        while start < len(observations):
+            end = min(start + OBSERVATIONS_BATCH_SIZE, len(observations))
+            while end < len(observations) and observations[end]["recorded_at"] == observations[end - 1]["recorded_at"]:
+                end += 1
+            chunk_rejected, chunk_error = await self._post_chunk(observations[start:end], progress)
             rejected += chunk_rejected
             error = chunk_error or error
+            start = end
         return rejected, error
 
     async def _post_chunk(self, chunk: List[dict], progress: "_Progress") -> Tuple[int, Optional[Exception]]:
