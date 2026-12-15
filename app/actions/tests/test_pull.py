@@ -427,7 +427,8 @@ async def test_a_position_uploaded_late_is_still_sent(api, state, sent, warnings
 
 
 @pytest.mark.asyncio
-async def test_positions_uploaded_three_days_late_are_still_sent(api, state, sent, warnings, integration):
+async def test_positions_uploaded_three_days_late_are_still_sent_within_the_hour(api, state, sent, warnings,
+                                                                               integration):
     """The empty days within LATE_DATA_GRACE_MS aren't moved past, so what the tracker uploads late is read."""
     api.add_vehicle(101)
     await state.set_cursor(integration, 101, NOW_MS - 3 * DAY)  # its last position, then out of coverage
@@ -435,12 +436,199 @@ async def test_positions_uploaded_three_days_late_are_still_sent(api, state, sen
     assert api.data_requests == windows(101, NOW_MS - 3 * DAY, 3)
     assert state.vehicle(integration, 101)["cursor"] == NOW_MS - 3 * DAY  # v1 moved it past the empty days
 
-    api.add_position(101, NOW_MS - 2 * DAY - 6 * 60 * MINUTE)  # back in coverage, it uploads what it buffered
-    api.add_position(101, NOW_MS - DAY)
+    api.add_position(101, NOW_MS - 2 * DAY - 6 * 60 * MINUTE)  # it uploads what it buffered, nothing newer yet
+    api.add_position(101, NOW_MS - 2 * DAY)
+    for _ in range(6):  # the next full read of its grace comes within the hour
+        api.now += 600
+        await pull(integration)
+    assert sent_times(sent) == [iso(NOW_MS - 2 * DAY - 6 * 60 * MINUTE), iso(NOW_MS - 2 * DAY)]
+
+
+async def silent_since(state, integration, uid, cursor, read_at):
+    await state.set_state(str(integration.id), "pull_observations", {"cursor": cursor, "late_data_read_at": read_at},
+                          source_id=f"vehicle:{uid}")
+
+
+def newest_window(uid, now_ms):
+    return (str(uid), now_ms - DAY, now_ms)
+
+
+@pytest.mark.asyncio
+async def test_a_silent_vehicle_costs_one_request_a_run_between_full_reads(api, state, sent, warnings, integration):
+    api.add_vehicle(101)
+    await silent_since(state, integration, 101, NOW_MS - 3 * DAY, int(NOW))  # read in full just now
+
+    requests_per_run = []
+    for _ in range(6):
+        api.now += 600
+        api.data_requests.clear()
+        await pull(integration)
+        requests_per_run.append(list(api.data_requests))
+
+    def now_ms(run):
+        return NOW_MS + (run + 1) * 10 * MINUTE
+
+    # Five runs read only the newest window; the sixth, an hour on, reads the grace in full (v1: 1 a run).
+    assert requests_per_run[:5] == [[newest_window(101, now_ms(run))] for run in range(5)]
+    assert requests_per_run[5] == windows(101, NOW_MS - 3 * DAY, 4, end_ms=now_ms(5))
+    assert state.vehicle(integration, 101)["late_data_read_at"] == int(NOW) + 3600
+    assert sent.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_silent_vehicle_that_is_back_has_its_grace_read_at_once(api, state, sent, warnings, integration):
+    """Read in full the run it's back, so its cursor never moves past what it uploaded late before."""
+    api.add_vehicle(101)
+    await silent_since(state, integration, 101, NOW_MS - 3 * DAY, int(NOW) - 600)
+    api.add_position(101, NOW_MS - 2 * DAY)  # buffered while out of coverage
+    api.add_position(101, NOW_MS - MINUTE)   # and its live position
+
+    await pull(integration)
+
+    assert api.data_requests == [newest_window(101, NOW_MS)] + windows(101, NOW_MS - 3 * DAY, 3)
+    assert sent_times(sent) == [iso(NOW_MS - 2 * DAY), iso(NOW_MS - MINUTE)]
+    assert state.vehicle(integration, 101)["cursor"] == NOW_MS - MINUTE
+
     api.data_requests.clear()
     api.now += 600
+    await pull(integration)  # no longer silent: one short window, as any vehicle that reports
+    assert api.data_requests == [("101", NOW_MS - MINUTE, NOW_MS + 10 * MINUTE)]
+    assert "late_data_read_at" not in state.vehicle(integration, 101)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", [
+    {"Lat": 0, "Lon": 0},             # a heartbeat without a GPS fix: dropped, not sent
+    {"Lat": 95.0, "Lon": 26.1},       # out of range: dropped
+    {"DateTime": "not a date"},       # unreadable
+])
+async def test_a_silent_vehicle_sending_only_what_cant_be_sent_stays_on_one_request_a_run(
+        api, state, sent, warnings, integration, record):
+    api.add_vehicle(101)
+    await silent_since(state, integration, 101, NOW_MS - 3 * DAY, int(NOW))
+    item = {"DateTime": text(NOW_MS - MINUTE), "Lat": -33.5, "Lon": 26.1, "Speed": 0, "Direction": 0, **record}
+    api.raw["101"] = [item]
+
+    requests_per_run = []
+    for _ in range(6):
+        api.now += 600
+        api.data_requests.clear()
+        await pull(integration)
+        requests_per_run.append(len(api.data_requests))
+
+    assert requests_per_run == [1, 1, 1, 1, 1, 1 + 3]  # still counted, at the hourly full read
+    assert sent.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_full_read_that_fails_part_way_is_not_taken_as_done(api, state, sent, warnings, integration):
+    api.add_vehicle(101)
+    api.add_vehicle(102)  # so the run doesn't fail for every vehicle failing
+    await up_to_date(state, integration, 102)
+    await silent_since(state, integration, 101, NOW_MS - 3 * DAY, int(NOW) - 3600)
+    api.fail(101, None, 500)  # the first window answers, the second fails every retry
+
+    result = await pull(integration)
+
+    assert result["vehicles_skipped"] == 1
+    assert state.vehicle(integration, 101)["late_data_read_at"] == int(NOW) - 3600
+    api.failures.clear()
+    api.data_requests.clear()
+    api.now += 600
+    await pull(integration)  # read in full again, not left for an hour
+    assert [r for r in api.data_requests if r[0] == "101"] == windows(101, NOW_MS - 3 * DAY, 4, end_ms=NOW_MS + 10 * MINUTE)
+
+
+@pytest.mark.asyncio
+async def test_a_read_time_a_few_seconds_ahead_is_a_clock_difference_not_damage(api, state, sent, warnings,
+                                                                                integration):
+    api.add_vehicle(101)
+    await silent_since(state, integration, 101, NOW_MS - 3 * DAY, int(NOW) + 30)
     await pull(integration)
-    assert sent_times(sent) == [iso(NOW_MS - 2 * DAY - 6 * 60 * MINUTE), iso(NOW_MS - DAY)]
+    assert api.data_requests == [newest_window(101, NOW_MS)]
+
+
+@pytest.mark.asyncio
+async def test_a_silent_vehicle_stays_on_the_hourly_schedule_as_its_cursor_falls_behind(api, state, sent, warnings,
+                                                                                      integration):
+    """A full read leaves the cursor up to a window past the grace; the runs before the next one don't take the
+    vehicle for one catching up, which is read in full every run."""
+    api.add_vehicle(101)
+    await silent_since(state, integration, 101, NOW_MS - 8 * DAY + MINUTE, int(NOW))
+    for _ in range(5):
+        api.now += 600
+        api.data_requests.clear()
+        await pull(integration)
+        assert len(api.data_requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_vehicle_back_then_silent_again_gets_a_fresh_read_time(api, state, sent, warnings, integration):
+    api.add_vehicle(101)
+    await silent_since(state, integration, 101, NOW_MS - 3 * DAY, int(NOW) - 600)
+    api.add_position(101, NOW_MS - MINUTE)
+    await pull(integration)  # back
+    assert "late_data_read_at" not in state.vehicle(integration, 101)
+
+    api.now += 2 * 24 * 3600  # silent again for two days
+    await pull(integration)  # read in full, as it hadn't been since it went silent
+    assert handlers._is_time(state.vehicle(integration, 101)["late_data_read_at"])
+
+
+@pytest.mark.asyncio
+async def test_a_run_starting_a_few_seconds_short_of_the_hour_still_reads_in_full(api, state, sent, warnings,
+                                                                                 integration):
+    api.add_vehicle(101)
+    await silent_since(state, integration, 101, NOW_MS - 3 * DAY, int(NOW) - 3590)
+    await pull(integration)
+    assert api.data_requests == windows(101, NOW_MS - 3 * DAY, 3)  # not left to the run after, 70 minutes on
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_at", ["2026-12-11", None, True, NOW + 3600])
+async def test_a_read_time_that_isnt_a_time_up_to_now_means_a_full_read(api, state, sent, warnings, integration,
+                                                                        read_at):
+    api.add_vehicle(101)
+    await silent_since(state, integration, 101, NOW_MS - 3 * DAY, read_at)
+    await pull(integration)
+    assert api.data_requests == windows(101, NOW_MS - 3 * DAY, 3)
+    assert handlers._is_time(state.vehicle(integration, 101)["late_data_read_at"])
+
+
+@pytest.mark.asyncio
+async def test_vehicles_that_went_silent_together_are_read_in_full_in_different_runs(api, state, sent, warnings,
+                                                                                     integration):
+    uids = list(range(101, 121))
+    for uid in uids:
+        api.add_vehicle(uid)
+        await state.set_cursor(integration, uid, NOW_MS - 3 * DAY)
+    await pull(integration)  # every one read in full: none had been
+
+    full_reads = []
+    for _ in range(6):
+        api.now += 600
+        api.data_requests.clear()
+        await pull(integration)
+        full_reads.append({uid for uid, start, _ in api.data_requests if start == NOW_MS - 3 * DAY})
+
+    assert set().union(*full_reads) == {str(uid) for uid in uids}  # each read in full again within the hour
+    assert sum(len(run) for run in full_reads) == len(uids)  # once
+    assert max(len(run) for run in full_reads) < len(uids) / 2  # spread over the runs, not all in one
+
+
+def test_no_vehicle_is_read_in_full_again_the_run_after_its_first_full_read():
+    now = int(NOW)
+    for uid in map(str, range(10_000)):
+        read_at = handlers._late_data_read_at({}, uid, now)
+        assert not handlers._late_data_reread_due({"late_data_read_at": read_at}, now + 600), uid
+
+
+@pytest.mark.asyncio
+async def test_a_vehicle_seen_for_the_first_time_reads_its_lookback(api, state, sent, warnings, integration):
+    api.add_vehicle(101)
+    api.add_position(101, NOW_MS - 5 * DAY)
+    await pull(integration)
+    assert sent_times(sent) == [iso(NOW_MS - 5 * DAY)]
 
 
 @pytest.mark.asyncio

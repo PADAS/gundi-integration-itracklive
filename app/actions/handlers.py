@@ -8,6 +8,7 @@ import asyncio
 import functools
 import logging
 import time
+import zlib
 from collections import deque
 from datetime import datetime, timezone
 from typing import Dict, List, NamedTuple, Optional, Tuple
@@ -58,7 +59,8 @@ state_manager = IntegrationStateManager()
 PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 # State kept under the pull action, each under its own source_id:
 #   "vehicle:<UID>"           {"cursor": <epoch ms of the newest position sent>} and, while the vehicle fails,
-#                             "failures": <runs in a row>, "failing_since": <epoch s>, "last_error": <text>
+#                             "failures": <runs in a row>, "failing_since": <epoch s>, "last_error": <text>,
+#                             and while it is silent, "late_data_read_at": <epoch s> (see LATE_DATA_REREAD_SECONDS)
 #   RUN_LOCK_SOURCE_ID        held while a pull runs, so a slow run is never overlapped by the next one
 #   RESUME_SOURCE_ID          {"vehicle": <UID>}: the first vehicle a run didn't finish
 #   "__reported__:<problem>:<UID>"  set for REPORT_EVERY_SECONDS once a vehicle is reported
@@ -85,9 +87,25 @@ WINDOW_MS = MS_PER_DAY
 LATE_DATA_GRACE_MS = 7 * MS_PER_DAY
 # A vehicle reads at most this many windows a run, so one vehicle's backlog never holds up the others (v1
 # finished each vehicle's backlog before starting the next): it catches up over the following runs. A silent
-# vehicle's cursor stays up to LATE_DATA_GRACE_MS (and a window) back, so it reads that far every run: two
+# vehicle's cursor stays up to LATE_DATA_GRACE_MS (and a window) back, so a full read covers that much: two
 # windows more than the grace let it still reach now. That also covers a new vehicle's default lookback (7 days).
 WINDOWS_PER_VEHICLE_PER_RUN = LATE_DATA_GRACE_MS // WINDOW_MS + 2
+# A silent vehicle (nothing sent for over a window, its cursor within the grace) has its grace read in full only
+# this often, not every run: a full read is one request a day of the grace, about 8 where v1 made 1 (PR #1
+# review). Late uploads are then read up to this much later, and a vehicle that has never sent anything (no
+# cursor, so read from its lookback) may miss one dated within this much of its lookback's start. The runs in
+# between read only the newest window; if it has a position to send, the vehicle is back and its grace is read
+# in full at once, so the cursor never moves past what it uploaded late before its new positions. Unreadable
+# records and positions that would be dropped (at 0,0, say) don't count: they're counted at the full read.
+# A 429 still ends the run (_is_systemic); this only makes one less likely.
+LATE_DATA_REREAD_SECONDS = 3600
+# A run starts a few seconds earlier or later than the last one: the full read is due this much early, so it
+# comes once an hour rather than slipping to the run after.
+LATE_DATA_REREAD_SLACK_SECONDS = 300
+# Runs are this far apart (the schedule below, as v1's), which the first full reads are spread over.
+RUN_EVERY_SECONDS = 600
+# A read time saved this little in the future is a runner's clock running ahead, not damage.
+LATE_DATA_REREAD_CLOCK_TOLERANCE_SECONDS = 60
 # A vehicle silent for longer than this is read back no further: v1 had no limit (plan.md section 0).
 MAX_CATCH_UP_DAYS = 30
 
@@ -432,6 +450,34 @@ def _cursor(state: dict, till_ms: int) -> Optional[int]:
     return min(cursor, till_ms)
 
 
+def _late_data_reread_due(state: dict, now_s: int) -> bool:
+    """Whether a silent vehicle's grace is due a full read: never read yet, last read at least
+    LATE_DATA_REREAD_SECONDS less the slack ago, or the saved time is unusable (not a time, or after now beyond
+    the clock tolerance)."""
+    read_at = state.get("late_data_read_at")
+    if not _is_time(read_at):
+        return True
+    elapsed = now_s - read_at
+    return not -LATE_DATA_REREAD_CLOCK_TOLERANCE_SECONDS <= elapsed < LATE_DATA_REREAD_SECONDS - LATE_DATA_REREAD_SLACK_SECONDS
+
+
+def _still_silent(state: dict, till_ms: int) -> bool:
+    """Whether a vehicle read in full still has nothing sent within its newest window, so it stays silent."""
+    cursor = _cursor(state, till_ms)
+    return cursor is None or cursor < till_ms - WINDOW_MS
+
+
+def _late_data_read_at(state: dict, uid: str, now_s: int) -> int:
+    """The time saved for a full read. The first one is dated back by a part of the hour set by the vehicle's
+    UID, so vehicles that went silent together (a new connection's, say) are read in full in different runs
+    rather than all in one, which would bring back that run's burst of requests. By less than a read is due less a
+    run, so none is read in full again the very next run: the next full reads fall over the five runs after it."""
+    if _is_time(state.get("late_data_read_at")):
+        return now_s
+    spread = LATE_DATA_REREAD_SECONDS - LATE_DATA_REREAD_SLACK_SECONDS - RUN_EVERY_SECONDS
+    return now_s - zlib.crc32(uid.encode()) % spread
+
+
 def _is_time(value) -> bool:
     """Whether a saved value is an epoch time (a number, not a bool): older or damaged state may hold anything."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -724,8 +770,18 @@ class _ObservationsPuller:
                            self.label(vehicle), state.pop("cursor"), self.integration_id)
             await self._save_state(vehicle, state)
         window_start = self._start(cursor, till_ms)
+        now_s = till_ms // 1000
+        # Silent: more than a window to read, from no further back than the grace and a window, which a full read
+        # leaves its cursor within, plus the re-read interval, as now moves on while the cursor waits for the next
+        # full read. A longer catch-up is read in full every run.
+        silent = (till_ms - LATE_DATA_GRACE_MS - WINDOW_MS - LATE_DATA_REREAD_SECONDS * 1000
+                  <= window_start < till_ms - WINDOW_MS)
         windows = 0
         try:
+            if (silent and not _late_data_reread_due(state, now_s)
+                    and not await self._is_back(vehicle, cursor, till_ms)):
+                window_start = till_ms  # nothing to read this run: late uploads wait for the next full read
+                silent = False
             # As v1 since GUNDI-6026: at most WINDOW_MS at a time, each window sent and its cursor saved before
             # the next is read, so memory stays flat and an interrupted run loses nothing it sent.
             while window_start < till_ms and windows < WINDOWS_PER_VEHICLE_PER_RUN:
@@ -757,6 +813,11 @@ class _ObservationsPuller:
                 windows += 1
             if window_start < till_ms:
                 self.behind.add(vehicle.id)
+            elif silent and _still_silent(state, till_ms):
+                state["late_data_read_at"] = _late_data_read_at(state, vehicle.uid, now_s)
+                await self._save_state(vehicle, state)
+            elif silent and state.pop("late_data_read_at", None) is not None:
+                await self._save_state(vehicle, state)  # it's back: dated afresh if it goes silent again
         except _BatchRejected as e:
             await self._failed(vehicle, state, str(e), e.status_code, REJECTED_BY_GUNDI)
             return
@@ -778,6 +839,15 @@ class _ObservationsPuller:
                 state.pop(key, None)
             # Guarded: the vehicle was pulled, so a failure to clear its count mustn't end the run.
             await self._save_state(vehicle, state)
+
+    async def _is_back(self, vehicle: Vehicle, cursor: Optional[int], till_ms: int) -> bool:
+        """Whether a silent vehicle has a position to send in its newest window, so it's back and its grace is read
+        in full. Unreadable records and positions that would be dropped don't count, or a tracker that keeps
+        sending them (at 0,0 without a fix, say) would be read in full every run; they're counted at the full read."""
+        positions = await self.api.call(client.get_positions, vehicle.uid, _as_time(till_ms - WINDOW_MS),
+                                        _as_time(till_ms))
+        return any((cursor is None or position.timestamp_ms > cursor) and position.timestamp_ms <= till_ms
+                   and _drop_reason(position) is None for position in positions)
 
     async def _failed(self, vehicle: Vehicle, state: dict, error: str, status_code: Optional[int], cause: str):
         """Record a vehicle's failure; it's reported at the end of the run (see _report)."""
